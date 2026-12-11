@@ -47,6 +47,8 @@
 
 **出口标准**：`docker compose -f deploy/docker-compose.dev.yml up` 后，后端 `/healthz` 200，前端首页可打开。
 
+Sprint 0 实施记录：S0-1～S0-7 已落地并执行本地验收，逐项证据见 [Sprint 0 验收报告](reports/sprint-0.md)。S0-6 已通过本地同等门禁；远端结果以分支 GitHub Actions 为准。前端登录接口契约用浏览器模拟响应验证跳转，真实鉴权按 M1 接通。
+
 ### 3.2 M1 基础骨架（14 人日）
 
 | ID | 任务 | 估时 | 依赖 | 验收 |

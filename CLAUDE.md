@@ -21,8 +21,8 @@
 
 ## 当前状态
 
-- 设计 v1.0 已收口，开发尚未开始。
-- 下一步：Sprint 0（脚手架：目录结构、docker-compose.dev、FastAPI 骨架、Alembic 首迁移、Vue 骨架、CI 骨架）；交付后请更新本文档「快速开始」一节。
+- 设计 v1.0 已收口，Sprint 0 脚手架已实现，本地验收见 `docs/reports/sprint-0.md`。
+- 下一步：M1-1（密码哈希与管理员初始化）；真实鉴权自 M1-2 起接通。GitHub Actions 工作流已配置，远端结果以分支 GitHub Actions 为准。
 - 任务顺序与依赖见开发计划 §3，PR 描述中引用对应任务 ID（如 M2-12）。
 
 ## 分工
@@ -39,4 +39,40 @@
 
 ## 快速开始
 
-Sprint 0 完成后在此补充：本地启动、数据库迁移、测试、构建命令。
+
+仅开发环境使用下列默认凭据。需要 Docker Compose v2；本机开发使用 Python 3.11 与 Node 20.19+。
+
+```bash
+# 一键启动 PostgreSQL、Redis、API 与前端
+# 首次运行自动构建开发镜像
+docker compose -f deploy/docker-compose.dev.yml up -d --build --wait
+# 用户表首次迁移（显式执行，便于检查与回退）
+docker compose -f deploy/docker-compose.dev.yml exec api alembic upgrade head
+curl http://localhost:8000/healthz
+```
+
+打开 http://localhost:5173，未登录会跳到登录页。Sprint 0 仅有登录接入骨架与空工作台；M1 才提供管理员初始化、真实鉴权与改密服务。API 文档：http://localhost:8000/docs。
+
+```bash
+# 后端检查（容器 Python 3.11）
+docker compose -f deploy/docker-compose.dev.yml exec api ruff check .
+docker compose -f deploy/docker-compose.dev.yml exec api ruff format --check .
+docker compose -f deploy/docker-compose.dev.yml exec api mypy app
+docker compose -f deploy/docker-compose.dev.yml exec api pytest --cov=app --cov-fail-under=70
+# 验证迁移与模型一致
+docker compose -f deploy/docker-compose.dev.yml exec api alembic check
+# 前端检查与构建（容器 Node 20）
+docker compose -f deploy/docker-compose.dev.yml exec frontend npm run lint
+docker compose -f deploy/docker-compose.dev.yml exec frontend npm run format:check
+docker compose -f deploy/docker-compose.dev.yml exec frontend npm run typecheck
+docker compose -f deploy/docker-compose.dev.yml exec frontend npm test
+docker compose -f deploy/docker-compose.dev.yml exec frontend npm run build
+```
+
+数据库集成测试创建并清理 `sprint0_test_<uuid>` 独立数据库，需要开发数据库账号具有 CREATEDB 权限，不回退开发库。`alembic downgrade base` 是清空用户表的破坏性操作，仅在空测试库演练。
+
+本机热更新：先只启动 `postgres redis` 两个服务。后端进入 `backend/`，复制 `.env.example` 为 `.env`，用 Python 3.11 虚拟环境安装 `pip install -r requirements.lock`，运行 `uvicorn app.main:create_app --factory --reload --no-access-log`。前端进入 `frontend/`，运行 `npm ci && npm run dev`（Vite 默认代理本机 8000 端口）。环境变量经 `backend/app/core/config.py` 加载。
+
+默认端口：API 8000、前端 5173、PostgreSQL 55432、Redis 56379；均绑定 localhost。可用 `API_PORT`、`FRONTEND_PORT`、`POSTGRES_PORT`、`REDIS_PORT` 覆盖；更改本机数据库端口时同步 `.env`。停止用 `docker compose -f deploy/docker-compose.dev.yml down`，数据保留在命名卷中。
+
+开发镜像包含检查工具，不是生产镜像。GPU、模型、Celery、TLS 与正式部署按后续里程碑实现。

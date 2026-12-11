@@ -1,0 +1,43 @@
+包	版本	许可证
+alembic	1.20.1	MIT
+annotated-doc	0.0.7	MIT
+annotated-types	0.8.0	MIT
+anyio	4.16.0	MIT
+asyncpg	0.32.0	Apache-2.0
+certifi	2026.11.20	MPL-2.0
+click	8.5.1	BSD-3-Clause
+coverage	7.18.0	Apache-2.0
+fastapi	0.167.0	MIT
+greenlet	3.5.6	MIT AND PSF-2.0
+h11	0.16.0	MIT
+httpcore	1.0.9	BSD-3-Clause
+httpx	0.29.0	BSD-3-Clause
+idna	3.21	BSD-3-Clause
+iniconfig	2.3.1	MIT
+librt	0.17.0	MIT
+Mako	1.4.3	MIT
+MarkupSafe	3.0.4	BSD-3-Clause
+mypy	1.20.2	MIT
+mypy_extensions	1.2.0	MIT
+opentelemetry-api	1.46.1	Apache-2.0
+packaging	26.4	Apache-2.0 OR BSD-2-Clause
+pathspec	1.1.1	License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)
+pluggy	1.7.0	MIT
+pydantic	2.14.4	MIT
+pydantic-settings	2.16.4	MIT
+pydantic_core	2.50.5	MIT
+Pygments	2.21.0	BSD-2-Clause
+PyJWT	2.15.1	MIT
+pytest	8.4.2	MIT
+pytest-asyncio	0.26.0	Apache-2.0
+pytest-cov	6.3.0	MIT
+python-dotenv	1.2.4	BSD-3-Clause
+redis	5.3.1	MIT
+ruff	0.17.6	MIT
+SQLAlchemy	2.0.59	MIT
+starlette	1.10.0	BSD-3-Clause
+structlog	25.5.0	MIT OR Apache-2.0
+typing-inspection	0.4.5	MIT
+typing_extensions	4.16.0	PSF-2.0
+uvicorn	0.56.0	BSD-3-Clause
+wheel	0.46.3	MIT
