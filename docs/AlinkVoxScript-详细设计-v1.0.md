@@ -393,6 +393,10 @@ CREATE TABLE system_settings (
 - 全部 UUIDv4；`seq` 为会话/转写内自增整数；时间戳毫秒整数 `start_ms/end_ms`（相对音频开头）。
 - 所有接口时间字段 ISO8601（带时区）。
 
+### 3.5 Sprint 0 健康检查
+
+`GET /healthz` 无需鉴权，同时探测 PostgreSQL（`SELECT 1`）与 Redis（`PING`），各探测超时 3 秒。正常返回 HTTP 200 `{"status":"ok","checks":{"database":true,"redis":true}}`；依赖异常返回 HTTP 503，`status="unavailable"`，相应检查为 false。响应不包含连接串与异常文本。HTTP 响应携带 `X-Trace-ID`；未知异常的错误封套 `detail.trace_id` 与该响应头一致。
+
 ---
 
 ## 4. REST 接口契约

@@ -576,3 +576,10 @@ AlinkVoxScript/
 5. 产品差异化保持不变并向深做：多用户权限与审计、平板实时分发、转写稿版本化协作——开源生态中基本空白。
 6. 许可证红线：AGPL 系项目只借鉴思路；引入任何新依赖前登记许可证核查。
 
+
+### 11.1 Sprint 0 核查记录
+
+- 参考项目仅用于验证架构与算法思路，Sprint 0 未引入它们的代码、模型或运行依赖。
+- 已核查：[whisper_streaming](https://github.com/ufal/whisper_streaming)（MIT，LocalAgreement 参考）、[WhisperLive](https://github.com/collabora/WhisperLive)（MIT，WS 交互参考）、[RealtimeSTT](https://github.com/KoljaB/RealtimeSTT)（Apache-2.0，预览/确认文本参考）、[whisper-asr-webservice](https://github.com/ahmetoner/whisper-asr-webservice)（MIT，M4 服务边界参考）。
+- 项目源码许可不涵盖模型权重、FFmpeg 或传递依赖。未来引入时须按具体版本再次核查；Scriberr / Whishper 保持仅思路参考。
+- 本期实际依赖登记见 [dependency-licenses.md](dependency-licenses.md)，包版本以锁文件为准。

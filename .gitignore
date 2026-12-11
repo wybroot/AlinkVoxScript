@@ -31,3 +31,19 @@ Thumbs.db
 
 # ---- Claude Code ----
 .claude/settings.local.json
+
+# Sprint 0 检查产物
+.env.*
+!.env.example
+.ruff_cache/
+coverage.xml
+junit.xml
+coverage/
+
+# 可重新生成的本地验收产物；CI 通过 Actions artifacts 归档
+.artifacts/
+test-results/
+playwright-report/
+blob-report/
+.coverage.*
+*.tsbuildinfo
