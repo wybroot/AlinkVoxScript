@@ -14,6 +14,7 @@ AlinkVoxScript（声笺）—— 智能语音识别与转写系统。面向团�
 
 - 系统设计（v1.0，定稿）：[docs/AlinkVoxScript-系统设计-v1.0.md](docs/AlinkVoxScript-系统设计-v1.0.md)
 - 详细设计（v1.0）：[docs/AlinkVoxScript-详细设计-v1.0.md](docs/AlinkVoxScript-详细设计-v1.0.md) —— DDL、接口契约、WS 协议、算法参数、权限矩阵
+- 存储子系统设计（v1.0）：[docs/AlinkVoxScript-存储子系统设计-v1.0.md](docs/AlinkVoxScript-存储子系统设计-v1.0.md) —— MinIO、files 注册表、生命周期、容量规划
 - 开发计划（v1.0）：[docs/AlinkVoxScript-开发计划-v1.0.md](docs/AlinkVoxScript-开发计划-v1.0.md) —— 里程碑任务拆分与估算
 - 测试要求（v1.0）：[docs/AlinkVoxScript-测试要求-v1.0.md](docs/AlinkVoxScript-测试要求-v1.0.md) —— 分层测试、覆盖率门槛、用例清单、CI
 - 冒烟与验收要求（v1.0）：[docs/AlinkVoxScript-冒烟与验收要求-v1.0.md](docs/AlinkVoxScript-冒烟与验收要求-v1.0.md) —— 冒烟清单、验收标准、演示脚本、发布门禁
@@ -24,11 +25,12 @@ AlinkVoxScript（声笺）—— 智能语音识别与转写系统。面向团�
 - 后端：FastAPI + SQLAlchemy 2 + Celery + Redis + PostgreSQL
 - 前端：Vue 3 + TypeScript + Vite + Naive UI
 - 识别：faster-whisper / FunASR（本地）+ 云厂商适配器；说话人分离 pyannote；LLM 可插拔
+- 存储：MinIO（S3 兼容）对象存储；开发环境可用本地目录驱动
 - 部署：Docker Compose，GPU ≥ 8GB
 
 ## 状态
 
-Sprint 0 脚手架与本地验收已完成，记录见 [Sprint 0 报告](docs/reports/sprint-0.md)。后续从 M1-1 开始；真实账号登录尚未接通，GitHub Actions 远端结果以分支运行记录为准。
+Sprint 0 脚手架与本地验收已完成，记录见 [Sprint 0 报告](docs/reports/sprint-0.md)。存储子系统（MinIO + files 注册表）已纳入设计，M1 先行实施；后续从 M1-11 开始。真实账号登录尚未接通，GitHub Actions 远端结果以分支运行记录为准。
 
 ## 快速开始（Sprint 0）
 

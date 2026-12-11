@@ -46,7 +46,7 @@
 
 ### 4.1 环境
 
-- **CI**：GitHub Actions（ubuntu-latest，无 GPU）。集成测试用 testcontainers 起 PostgreSQL 15 + Redis 7；ASR/LLM 一律 mock。
+- **CI**：GitHub Actions（ubuntu-latest，无 GPU）。集成测试用 testcontainers 起 PostgreSQL 15 + Redis 7；存储相关用例优先使用 MinIO testcontainer（或 local 驱动）；ASR/LLM 一律 mock。
 - **本地**：docker compose dev 服务 + 本机 Python/Node；真实模型测试需 GPU 机器（夜间或手动）。
 - **验收环境**：GPU 服务器 + 平板 + USB 麦克风（见验收文档）。
 
@@ -143,6 +143,19 @@ fixtures/
 | U-ASV-03 | 空闲卸载：缩短超时→模型卸载→再次请求 | 自动加载成功，首请求延迟可接受 |
 | U-ASV-04 | 服务停止后 backend 发起任务 | ENGINE_UNAVAILABLE，任务 failed 可重试 |
 
+### 5.6 存储与文件（M1）
+
+| 编号 | 用例 | 期望 |
+|---|---|---|
+| U-STOR-01 | BlobStore local 与 s3 实现同一批操作 | put/get/range/delete 行为一致 |
+| U-STOR-02 | 同 owner 相同 sha256 重复上传 | 对象复用、ref_count 增加 |
+| U-STOR-03 | 配额超限 init | 413 STORAGE_QUOTA_EXCEEDED |
+| U-STOR-04 | complete 时大小/哈希不符 | 409 UPLOAD_INCOMPLETE |
+| U-STOR-05 | 预签名 GET 过期 | 对象存储拒绝（403/401） |
+| U-STOR-06 | 原件到期清理 | 对象删除、files 置 deleted；播放音频与文本不受影响 |
+| U-STOR-07 | 中间 WAV 生命周期 | 任务成功即删；失败保留 24h |
+| U-STOR-08 | 播放音频转码 | m4a 48kbps、ffprobe 可解析、时长与源一致 |
+
 ---
 
 ## 6. 集成测试清单
@@ -163,6 +176,9 @@ fixtures/
 | I-12 | 审计：关键动作（登录失败/分享/锁定/引擎变更） | audit_logs 有对应记录，含 actor/ip |
 | I-13 | 文件转写经独立 ASR 服务（mock 服务容器） | 链路贯通、参数透传正确 |
 | I-14 | ASR 服务挂掉后发起转写 | 任务 failed（ENGINE_UNAVAILABLE），重试 1 次后仍失败则终止 |
+| I-15 | 两段式上传（init→PUT→complete）→创建转写 | 链路贯通；files 记录正确（原件/播放各一条） |
+| I-16 | 播放端点 302 预签名 + Range 请求 | 206 局部内容，拖动可用 |
+| I-17 | MinIO 不可达时上传/转写 | 失败 STORAGE_BACKEND_UNAVAILABLE，可重试 |
 
 ---
 
@@ -252,6 +268,7 @@ fixtures/
 | SEC-8 | 导出下载链接伪造 | 签名校验失败 401 |
 | SEC-9 | WS 未认证连接 | 关闭码 4001/4401 |
 | SEC-10 | XSS：转写文本包含 `<script>` | 前端渲染转义（纯文本展示） |
+| SEC-11 | 预签名 URL 篡改对象路径 | 签名失败/403，不能越权写入或读取 |
 
 ---
 

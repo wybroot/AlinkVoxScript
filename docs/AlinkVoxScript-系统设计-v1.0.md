@@ -130,9 +130,9 @@ AlinkVoxScript（声笺）是一个面向团队内部使用的智能语音识别
 │  └─ 定时任务：留存清理、用量汇总                                          │
 └────────────┬────────────────────────────────────────────────────────────┘
              │
-      ┌──────▼──────────────┐
-      │ 文件存储（本地磁盘）  │  音频原始文件、归一化 WAV、导出文件
-      └─────────────────────┘
+      ┌──────▼──────────────────┐
+      │ 对象存储 MinIO（S3 兼容） │  原件、播放音频、会话录音、导出
+      └─────────────────────────┘
 ```
 
 ### 3.2 技术选型
@@ -150,13 +150,14 @@ AlinkVoxScript（声笺）是一个面向团队内部使用的智能语音识别
 | VAD | Silero VAD | 实时断句与文件长音频切分 |
 | LLM | OpenAI 兼容接口（云）+ Ollama / vLLM（本地） | 可插拔层统一 |
 | 音频处理 | ffmpeg | 解封装、重采样 16kHz 单声道 |
+| 对象存储 | MinIO（S3 兼容） | 原件/播放音频/会话录音/导出统一托管；预签名直传与 Range 播放；本地目录驱动仅开发用 |
 | 导出 | python-docx + weasyprint | Word / PDF |
 | 加密 | Fernet（引擎密钥）、bcrypt（密码） | 密钥由环境变量主密钥派生 |
 | 部署 | Docker Compose | PG + Redis + API + Worker + Nginx（前端静态 + TLS 反代） |
 
 ### 3.3 部署拓扑
 
-- 一台带 GPU（≥8GB）的服务器运行全部容器；M4 起增加独立 ASR 推理服务容器（`asr_service`），GPU 由该服务独占；Nginx 终止 TLS（局域网自签名或内部 CA），前端静态资源与 `/api`、`/ws` 反代。
+- 一台带 GPU（≥8GB）的服务器运行全部容器；M4 起增加独立 ASR 推理服务容器（`asr_service`），GPU 由该服务独占；Nginx 终止 TLS（局域网自签名或内部 CA），前端静态资源与 `/api`、`/ws` 反代。生产环境另起 MinIO 容器（挂载 2TB 数据盘），API/Worker 经 S3 协议访问；开发环境可用本地目录驱动。
 - 现场采集机（M4 起）仅运行采集 Agent 或直接打开浏览器采集页；平板经局域网访问服务器。
 - GPU 独占给 Worker（separate worker 队列），API 进程不占显存。
 
@@ -195,7 +196,7 @@ WS 接收 PCM → 环形缓冲（保留最近 ~30s 用于回填）
   → Silero VAD（每 20ms 帧）
   → 断句条件：静音 ≥500ms 且本段 ≥1s，或段长 ≥12s 强制切分
   → 见 4.2 伪流式识别
-同时：若会话选择留存 → PCM 顺序写盘（临时 raw），会话结束转 WAV 归档
+同时：若会话选择留存 → PCM 顺序写盘（临时 raw，仅崩溃恢复用），会话结束转 m4a 归档并登记 files
 ```
 
 同一会话同时只允许一个活跃采集端（令牌单活；重连宽限 30s，令牌可轮换）。
@@ -252,7 +253,7 @@ WS 接收 PCM → 环形缓冲（保留最近 ~30s 用于回填）
   - 自动滚动跟随最新文本；用户可「暂停跟随」并向上回溯，**仅影响该设备的视图**，不向服务端发送暂停/背压信号；
   - 服务端持续识别、持续入库、持续广播，与任何观众端的查看行为解耦；
   - 「回到底部」按钮恢复跟随；字号/暗色模式本地存储。
-- **会话结束**：停止采集 → 等待最后片段 final/回填完成 → 生成 transcript（source_type=live，folder_id 归档）→ 若留存音频则归档 WAV 并写入 `audio_path` → 触发可选自动摘要 → 状态 `ended`。观众端收到 `session_ended` 后保留回看（转为转写详情只读/按权限访问）。
+- **会话结束**：停止采集 → 等待最后片段 final/回填完成 → 生成 transcript（source_type=live，folder_id 归档）→ 若留存音频则转 m4a 归档并登记 `files(live_recording)` → 触发可选自动摘要 → 状态 `ended`。观众端收到 `session_ended` 后保留回看（转为转写详情只读/按权限访问）。
 
 ### 4.4 ASR 适配层
 
@@ -303,11 +304,13 @@ class ASREngine(Protocol):
 - PDF：先渲染 HTML（Jinja2 模板）再 weasyprint，与 Word 版式一致。
 - 导出为异步任务（长文稿不阻塞请求），生成后下载链接有时效。
 
-### 4.9 留存与清理
+### 4.9 存储、留存与清理
 
-- `transcripts.audio_expires_at` / `live_sessions.save_audio` 决定音频生命周期。
-- 后台可配：全局默认留存天数、清理时间窗口；定时任务删除过期音频文件与记录，写审计。
-- 实时会话：用户开始前可选是否留存音频；不留存则只保留文本（PCM 仍会短暂落盘用于识别，会话结束即清理）。
+- 所有非结构化数据（上传原件、播放音频、会话录音、导出产物）统一经对象存储（MinIO，S3 兼容）与 `files` 注册表管理，详见《存储子系统设计》与详细设计 §2/§14。
+- 每类对象留存独立可配：原件默认 30 天、播放音频 90 天、导出 7 天；到期只删文件，转写文本永久保留。
+- 识别用的归一化 WAV 是中间产物，任务完成即删；实时会话 PCM 仅用于崩溃恢复，收尾转码后清理。
+- 实时会话：用户开始前可选是否留存音频；不留存则只保留文本。
+- 后台提供存储用量看板（按类型/用户）、配额设置与 80% 磁盘告警。
 
 ### 4.10 管理后台
 
@@ -350,6 +353,8 @@ class ASREngine(Protocol):
 
 **live_sessions**：`id, host_id, title, status(idle|live|ending|ended|failed), engine_id, language, diarize, save_audio, folder_id, transcript_id(null), capture_token_hash, source_type(browser|agent|stream), started_at, ended_at`
 
+**files**：`id, owner_id, kind(upload_original|playback_audio|live_recording|export|attachment), transcript_id(null), live_session_id(null), storage(local|s3), object_key, mime, size_bytes, sha256, ref_count, duration_ms(null), status(pending|ready|deleted), expires_at(null), deleted_at(null)`；idx(owner_id,kind)、(owner_id,sha256)、(expires_at) where ready
+
 **summaries**：`id, transcript_id, template_id, template_snapshot(text), status, content_md, model, tokens_in, tokens_out, created_by`
 **summary_templates**：`id, name, prompt, is_builtin, updated_by`
 
@@ -363,7 +368,7 @@ class ASREngine(Protocol):
 
 **refresh_tokens**：`id, user_id, token_hash, expires_at, revoked_at(null)`
 
-**system_settings**（KV）：`summary_trigger(manual|auto), file_max_hours(null=不限), audio_retention_days, session_join_policy` 等
+**system_settings**（KV）：`summary_trigger(manual|auto), file_max_hours(null=不限), storage_quota_gb, original_retention_days, playback_retention_days, export_retention_days, session_join_policy` 等
 
 ---
 
@@ -378,7 +383,9 @@ class ASREngine(Protocol):
 - `POST /auth/change-password`（首登强制）
 
 **转写**
-- `POST /transcripts`（multipart：file、title、language、diarize、folder_id）→ 202 + job
+- `POST /uploads/init`（filename、size、sha256、content_type）→ 预签名直传；`POST /uploads/{id}/complete` → `{file_id}`（两段式上传，详见存储子系统设计 §6）
+- `POST /transcripts`（file_id、title、language、diarize、folder_id）→ 202 + job
+- `GET /transcripts/{id}/audio?kind=playback|original` → 302 预签名（Range 可用）
 - `GET /transcripts?folder_id=&tag=&q=&sort=&page=`
 - `GET /transcripts/{id}`（含 segments、speakers、版本摘要、权限信息）
 - `PATCH /transcripts/{id}`（title、folder_id）
@@ -444,10 +451,10 @@ class ASREngine(Protocol):
 ### 7.1 文件转写
 
 ```
-上传 → API 落盘 + 建 transcript(queued) → Celery(transcribe)
-Worker: ffmpeg 归一化 16k mono → ASR（分块/VAD）→（可选）pyannote 对齐
-      → segments/speakers 入库 → transcript(done) →（可选）自动摘要
-前端：轮询/订阅 job 进度；详情页回放 + 时间轴联动
+上传（预签名直传 MinIO）→ 登记 files + 建 transcript(queued) → Celery(transcribe)
+Worker: ffmpeg 抽取音轨/归一化 → ASR（分块/VAD）→（可选）pyannote 对齐
+      → 生成播放音频 m4a（48kbps）入对象存储 → segments/speakers 入库 → transcript(done) →（可选）自动摘要
+前端：轮询/订阅 job 进度；详情页经预签名 URL 回放（m4a）+ 时间轴联动
 ```
 
 ### 7.2 实时会话（含平板分发）
@@ -482,8 +489,9 @@ Worker: ffmpeg 归一化 16k mono → ASR（分块/VAD）→（可选）pyannote
 
 ### 8.2 容量估算
 
-- WAV 16kHz/16bit/mono ≈ 115MB/h；2 小时会议 ≈ 230MB。
-- 500 用户 × 每人 10 小时录音/月 ≈ 575GB/月（未压缩估算，需按留存策略清理或转码压缩，如留存 m4a 48kbps ≈ 21MB/h）。
+- 归一化 WAV 仅作识别中间产物（115MB/h），成功即删；长期只保留播放音频 m4a 48kbps ≈ 22MB/h 与原件（默认 30 天）。
+- 500 用户 × 10 小时/月：播放音频约 108GB/月（90 天留存约 324GB 稳态）、原件约 144GB/月（30 天留存约 144GB 稳态），合计约 470GB；视频原件按 1.2GB/h 计，占比 10% 时约 +600GB。
+- 规划：2TB 数据盘可覆盖 ≤500 用户且视频占比 ≤15–20%；超限时将 MinIO 存储卷切换至 NAS/外部 S3（只改配置）。详见存储子系统设计 §10。
 
 ### 8.3 安全与审计
 
@@ -503,7 +511,7 @@ Worker: ffmpeg 归一化 16k mono → ASR（分块/VAD）→（可选）pyannote
 
 | 阶段 | 内容 | 验收标准 |
 |---|---|---|
-| **M1 基础骨架** | 项目脚手架、Docker Compose、鉴权（管理员建号/首登改密）、上传→ffmpeg→faster-whisper→段落入库、列表/详情/回放 | 上传 10 分钟音频，30 分钟内出可编辑转写稿 |
+| **M1 基础骨架** | 项目脚手架、Docker Compose、存储子系统（MinIO + files 注册表 + 播放转码）、鉴权（管理员建号/首登改密）、上传→ffmpeg→faster-whisper→段落入库、列表/详情/回放 | 上传 10 分钟音频，30 分钟内出可编辑转写稿；原件 30 天策略与配额生效 |
 | **M2 实时基础** | 会话模型、浏览器直采、伪流式（partial/final/revise）、流式策略对比（固定窗口 vs LocalAgreement）、观众 WS、观众页（平板/手机，滚动/暂停跟随/回溯/常亮）、会话归档 | 现场录音 5 分钟，平板 4s 内看到确认文本；暂停回溯不影响采集；手机与平板均可正常观看；产出策略对比报告并定默认 |
 | **M3 协作与组织** | 最小编辑、版本锁定、成员分享、多层文件夹、标签、MD/Word/PDF 导出 | 全流程：上传→编辑→分享→版本恢复→导出 |
 | **M4 增强与后台** | 说话人分离（文件）、LLM 摘要（含结构化输出）、管理后台（用户/引擎/统计/审计/设置）、留存清理、本地采集 Agent、ASR 推理服务独立化 | 管理员通过后台切换引擎无需重启；分离+摘要可用；ASR 服务故障可回退；结构化摘要字段完整 |
@@ -519,7 +527,7 @@ AlinkVoxScript/
 │   │   ├── core/           # 配置、安全、审计
 │   │   ├── models/         # SQLAlchemy
 │   │   ├── schemas/        # Pydantic
-│   │   ├── services/       # asr/, llm/, diarization/, live/, export/
+│   │   ├── services/       # asr/, llm/, diarization/, live/, export/, storage/
 │   │   ├── workers/        # Celery 任务
 │   │   └── ws/             # capture / viewer 网关
 │   ├── alembic/
@@ -542,7 +550,7 @@ AlinkVoxScript/
 | 8GB 显存并发 | 实时会话期间文件任务全部排队 | 优先级队列；后续多 GPU / 云引擎分流 |
 | 方言覆盖 | whisper 对方言支持因语言而异 | 语言选择中标注方言支持等级；可接云厂商方言引擎 |
 | 平板并发规模 | 单会话 30+ 观众 | Redis Pub/Sub 扇出；压测后决定是否上 Redis Stream |
-| 音频留存成本 | 无硬限上传 + 默认保留 | 留存策略 + 转码压缩（m4a 48kbps）可后续加入 |
+| 存储增长 | 视频原件与历史音频累积，磁盘写满 | MinIO + 分层留存（原件 30 天/播放 90 天）+ 配额 + 80% 告警；容量规划见存储子系统设计 §10 |
 | 会话加入策略 | 「必须登录即可加入」是否足够 | 采用登录可见；如需名单制，加 `session_members` |
 | 开源许可证合规 | 引入 AGPL 代码或模型许可不明的组件 | 只依赖 MIT/Apache 库；成品项目只借鉴思路不复制代码；引入前登记许可证核查 |
 

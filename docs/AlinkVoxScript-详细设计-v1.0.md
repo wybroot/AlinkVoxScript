@@ -46,6 +46,7 @@ app/
 │   │   ├── broadcaster.py  # Redis PUBLISH 封装
 │   │   └── finalizer.py    # 会话收尾：音频归档、状态流转
 │   ├── media.py            # ffprobe/ffmpeg 封装
+│   ├── storage/            # BlobStore（local/s3-MinIO）、files 注册表、配额、生命周期
 │   ├── transcript.py       # 快照、版本、锁定业务
 │   ├── summary.py          # 模板渲染、触发策略解析
 │   ├── export/             # md/txt/docx/pdf 渲染
@@ -226,6 +227,33 @@ CREATE TABLE live_sessions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind varchar(24) NOT NULL
+    CHECK (kind IN ('upload_original','playback_audio','live_recording','export','attachment')),
+  transcript_id uuid REFERENCES transcripts(id) ON DELETE SET NULL,
+  live_session_id uuid REFERENCES live_sessions(id) ON DELETE SET NULL,
+  storage varchar(8) NOT NULL CHECK (storage IN ('local','s3')),
+  object_key text NOT NULL,
+  mime varchar(128),
+  size_bytes bigint NOT NULL,
+  sha256 char(64) NOT NULL,
+  ref_count integer NOT NULL DEFAULT 1,
+  duration_ms integer,
+  status varchar(16) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','ready','deleted')),
+  expires_at timestamptz,
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (storage, object_key)
+);
+CREATE INDEX idx_files_owner_kind ON files(owner_id, kind);
+CREATE INDEX idx_files_transcript ON files(transcript_id);
+CREATE INDEX idx_files_sha ON files(owner_id, sha256);
+CREATE INDEX idx_files_expiry ON files(expires_at) WHERE status = 'ready';
+
 CREATE TABLE summary_templates (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name varchar(64) NOT NULL UNIQUE,
@@ -335,6 +363,7 @@ CREATE TABLE system_settings (
 - 快照 JSONB 结构：`{ "segments": [{id,seq,start_ms,end_ms,text,speaker_label,confidence,revised}], "speakers": [{label,display_name,color}], "locked": bool }`（快照内理论使用 `speaker_label` 二义唯一，避免跨表 id）。
 - 软删除仅 `transcripts.deleted_at`；列表、详情默认过滤。
 - `segments.text` 全文检索用 trigram `ILIKE '%q%'`（中文分词成本高，v1 用 trigram）。
+- **files 为所有非结构化对象的唯一事实源**：原件、播放音频、会话录音、导出、附件均登记于此；`transcripts.audio_path` 仅为历史兼容字段，新逻辑以 `files(kind=playback_audio, transcript_id)` 定位播放音频。
 
 ---
 
@@ -378,6 +407,11 @@ CREATE TABLE system_settings (
 | TAG_DUPLICATE | 409 | 标签名重复 |
 | FILE_FORMAT_UNSUPPORTED | 415 | 格式不在白名单或 ffprobe 识别失败 |
 | FILE_TOO_LARGE | 413 | 超过后台配置上限 |
+| STORAGE_QUOTA_EXCEEDED | 413 | 超出用户存储配额 |
+| STORAGE_BACKEND_UNAVAILABLE | 503 | 对象存储不可达 |
+| UPLOAD_NOT_FOUND | 404 | 上传会话不存在 |
+| UPLOAD_INCOMPLETE | 409 | 上传未完成或校验失败 |
+| FILE_EXPIRED | 410 | 文件已过期清理 |
 | ENGINE_UNAVAILABLE | 503 | 引擎不可用/未配置默认引擎 |
 | ENGINE_TEST_FAILED | 422 | 引擎连通性测试失败 |
 | SESSION_STATE_INVALID | 409 | 会话状态不允许该操作（如已结束仍 start） |
@@ -419,7 +453,7 @@ CREATE TABLE system_settings (
 
 | 方法/路径 | 说明 |
 |---|---|
-| POST / | multipart：`file`、`title?`（默认取文件名）、`language`（默认 zh）、`diarize`（bool）、`folder_id?` → 202 `{transcript_id, job_id}` |
+| POST / | `{file_id, title?, language, diarize, folder_id?}` → 202 `{transcript_id, job_id}`（两段式上传后创建） |
 | GET / | 查询：`folder_id`（含子目录，`recursive=true`）、`tag`、`q`、`sort`（created_at\|updated_at\|duration，默认 created_at desc）、分页 |
 | GET /{id} | 元信息 + `speakers` + `my_permission`（owner/edit/view）+ `latest_summary`；不含全量段落 |
 | PATCH /{id} | `{title?, folder_id?}`（owner 或 edit 成员） |
@@ -437,7 +471,11 @@ CREATE TABLE system_settings (
 | PATCH /{id}/speakers/{sid} | `{display_name?, color?}` |
 | PUT /{id}/tags | `{tag_ids:[...]}` |
 
-上传校验：扩展名白名单（mp3/wav/m4a/aac/flac/ogg/mp4/mov/mkv/avi）+ ffprobe 可解析出音频流；超限返回 413。文件落盘后异步任务开始。
+上传校验：扩展名白名单（mp3/wav/m4a/aac/flac/ogg/mp4/mov/mkv/avi）+ ffprobe 可解析出音频流；超限 413；配额不足 413 `STORAGE_QUOTA_EXCEEDED`。
+
+两段式上传：`POST /api/uploads/init`（filename/size/sha256/content_type）→ 客户端用预签名 URL 直传 MinIO → `POST /api/uploads/{id}/complete`（校验大小/哈希）→ `POST /api/transcripts {file_id}`；`upload_mode=proxy` 时由 API 流式转存。
+
+播放：`GET /api/transcripts/{id}/audio?kind=playback|original` → 302 预签名 GET（TTL 1h，支持 Range）。
 
 ### 4.3 批量编辑（澄清）
 
@@ -474,7 +512,7 @@ PUT /api/transcripts/{id}/segments
 
 - `POST /api/transcripts/{id}/summaries {template_id}` → 202 `{job_id}`；`GET /api/transcripts/{id}/summaries`；`GET /api/summaries/{id}`。
 - `GET /api/summary-templates`（全员可读）；管理员 CRUD 在 `/api/admin/summary-templates`。
-- `POST /api/transcripts/{id}/export {format: md|txt|docx|pdf, options:{include_timestamps:true, include_speakers:true}}` → 202 `{job_id}`；完成后 `GET /api/jobs/{id}` 返回 `{download_url}`（签名 token，1h 有效）；`GET /api/exports/{token}` 下载。
+- `POST /api/transcripts/{id}/export {format: md|txt|docx|pdf, options:{include_timestamps:true, include_speakers:true}}` → 202 `{job_id}`；完成后 `GET /api/jobs/{id}` 返回 `{download_url}`（签名 token，1h 有效）；`GET /api/exports/{token}` 校验签名后 302 到对象存储预签名 URL（1h）。
 - `GET /api/jobs/{id}` 通用任务查询；`POST /api/jobs/{id}/cancel`（仅 queued/running 且任务可取消：转写/导出）。
 
 ### 4.7 管理后台 `/api/admin`
@@ -690,12 +728,13 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 
 ## 8. 文件转写管线详设
 
-1. 上传：流式写 `STORAGE/uploads/{yyyy}/{mm}/{uuid}/original.<ext>`；超过 settings 上限 → 413；扩展名白名单 + ffprobe 校验 → 415。
-2. ffmpeg 归一化：`-vn -ac 1 -ar 16000 -c:a pcm_s16le normalized.wav`；失败 → job failed（`MEDIA_DECODE_FAILED` 记 error 字段）。
+1. 上传：两段式入 MinIO（前缀 `uploads/{yyyy}/{mm}/{uuid}/original.<ext>`），`files` 登记 `upload_original`（`expires_at=原件留存天数`，默认 30 天）；超出 settings 上限 → 413；扩展名白名单 + ffprobe 校验 → 415；配额校验 → 413。
+2. ffmpeg 归一化：临时下载副本 → `-vn -ac 1 -ar 16000 -c:a pcm_s16le` 中间 WAV（识别用，不入对象存储、完成后删除）；失败 → job failed（`MEDIA_DECODE_FAILED` 记 error 字段）。
 3. ASR：faster-whisper 内置 VAD 分块（30s 窗口），`beam_size=5`，`language` 显式传入；进度 = 已处理时长/总时长。
 4. 可选分离：pyannote → 说话人区间；按交叠比例（>50%）绑定到段落，生成 speakers。
-5. 入库：segments 批量写（每 100 段一批），更新 duration/char_count，status=done；写 usage_records。
-6. 自动摘要（settings `summary_trigger=auto`）：入队 summarize，模板取默认（内置「会议纪要」）；失败不影响转写状态，摘要单独置 failed。
+5. 转码播放音频：`-vn -ac 1 -c:a aac -b:a 48k -movflags +faststart` → `playback.m4a` 入 `playback/` 前缀，登记 `files(kind=playback_audio)`（默认 90 天）；播放器只读这一份。
+6. 入库：segments 批量写（每 100 段一批），更新 duration/char_count，status=done；写 usage_records。
+7. 自动摘要（settings `summary_trigger=auto`）：入队 summarize，模板取默认（内置「会议纪要」）；失败不影响转写状态，摘要单独置 failed。
 
 重试策略：任务执行异常重试 1 次（Celery `autoretry_for` + backoff 60s）；仍失败置 failed 并记录 error。
 
@@ -728,7 +767,7 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 - 渲染器：md/txt（纯拼接）、docx（python-docx：标题、元信息表、段落列表）、pdf（Jinja2 HTML → weasyprint）。
 - 文件名：`{sanitized_title}_{yyyymmdd}.{ext}`；sanitize 仅保留中英文数字与 `-_`。
 - 下载令牌：JWT `{sub: job_id, exp: +1h}` 签名；刷新页面需重新生成链接（幂等：同一 job 重发布同 token 直到过期）。
-- 导出任务产物落 `STORAGE/exports/{job_id}/`，留存策略同音频清理（默认 7 天）。
+- 导出产物入对象存储 `exports/{job_id}/` 并登记 `files(kind=export, expires_at=7 天)`；下载经签名 token 302 到预签名 URL。
 
 ### 10.3 ASR 推理服务（M4）
 
@@ -807,7 +846,13 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 | FERNET_KEY | 引擎配置加密主密钥 |
 | DATABASE_URL | postgresql+asyncpg://... |
 | REDIS_URL | redis://... |
-| STORAGE_DIR | 存储根目录（默认 /data） |
+| STORAGE_BACKEND | local / s3（生产默认 s3） |
+| STORAGE_DIR | 本地驱动根目录与临时目录（默认 /data） |
+| S3_ENDPOINT | MinIO 地址（如 http://minio:9000） |
+| S3_BUCKET | 默认 voxnote |
+| S3_ACCESS_KEY / S3_SECRET_KEY | 对象存储凭据 |
+| PRESIGN_PUT_TTL_SECONDS | 默认 900 |
+| PRESIGN_GET_TTL_SECONDS | 默认 3600 |
 | PUBLIC_BASE_URL | 对外地址（生成下载链接/WS URL） |
 | ACCESS_TOKEN_TTL_MINUTES | 默认 15 |
 | REFRESH_TOKEN_TTL_DAYS | 默认 7 |
@@ -821,7 +866,10 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 |---|---|---|
 | summary_trigger | "manual" | manual / auto |
 | file_max_hours | null | 单文件时长上限（null=不限） |
-| audio_retention_days | null | 音频留存天数（null=不自动清理） |
+| storage_quota_gb | 10 | 每用户存储配额（GB） |
+| original_retention_days | 30 | 上传原件留存天数 |
+| playback_retention_days | 90 | 播放音频留存天数（含 live_recording） |
+| upload_mode | "direct" | direct（预签名直传）/ proxy（API 转存） |
 | export_retention_days | 7 | 导出产物保留天数 |
 | live_default_save_audio | true | 实时会话默认是否留存音频 |
 | login_rate_limit | "5/5min" | 登录失败限流 |
@@ -835,26 +883,29 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 
 ## 14. 存储布局与清理
 
+生产：MinIO 单桶 `voxnote`，按前缀划分；本地驱动（开发/降级）在 `STORAGE_DIR` 下同构：
+
 ```
-STORAGE_DIR/
-├── uploads/{yyyy}/{mm}/{uuid}/original.<ext>    # 上传原件
-├── uploads/{yyyy}/{mm}/{uuid}/normalized.wav    # 归一化音频（识别用）
-├── live/{session_id}/audio.pcm                  # 会话中 PCM（仅 save_audio）
-├── live/{session_id}/audio.wav                  # 收尾转码后归档
-├── exports/{job_id}/{filename}
-└── tmp/                                          # 导出中间文件，定时清理
+voxnote/（或 STORAGE_DIR/）
+├── uploads/{yyyy}/{mm}/{uuid}/original.<ext>   # 原件（默认 30 天）
+├── playback/{transcript_id}.m4a                # 播放音频（默认 90 天）
+├── live/{session_id}.m4a                       # 实时会话录音（save_audio）
+└── exports/{job_id}/{filename}                 # 导出产物（默认 7 天）
 ```
 
+中间文件（`tmp/`、normalized WAV）只落本地临时目录，不进入对象存储。
+
 清理任务（Celery beat，每小时）：
-- `audio_retention_days` 非空：删除超期 `audio_path` 指向文件及 `normalized.wav`，`audio_expires_at` 置空。
-- 导出产物超 `export_retention_days` 删除。
+- 扫描 `files`：`status='ready' AND expires_at < now()` → 删除对象、`status='deleted'`、处理 ref_count，写审计 `storage.cleanup`。
+- 中间 WAV：任务成功即删；失败保留 24h 后清理。
 - `tmp/` 超 24h 删除。
+- 孤儿对象巡检（每日）：对象存在但无 files 记录超 24h → 告警，不自动删除。
 
 ---
 
 ## 15. 审计事件清单
 
-`auth.login`、`auth.login_failed`、`auth.refresh_reuse`、`transcript.create`、`transcript.update`、`transcript.delete`、`transcript.share`（member add/remove/change）、`transcript.lock`、`transcript.unlock`、`transcript.restore`、`transcript.export`、`summary.generate`、`live.start`、`live.stop`、`live.viewer_join`（节流记录）、`admin.user.create`、`admin.user.update`、`admin.user.reset_password`、`admin.engine.create/update/delete/test`、`admin.settings.update`、`retention.cleanup`。
+`auth.login`、`auth.login_failed`、`auth.refresh_reuse`、`transcript.create`、`transcript.update`、`transcript.delete`、`transcript.share`（member add/remove/change）、`transcript.lock`、`transcript.unlock`、`transcript.restore`、`transcript.export`、`summary.generate`、`live.start`、`live.stop`、`live.viewer_join`（节流记录）、`admin.user.create`、`admin.user.update`、`admin.user.reset_password`、`admin.engine.create/update/delete/test`、`admin.settings.update`、`storage.cleanup`、`retention.cleanup`。
 
 ---
 
@@ -868,6 +919,7 @@ STORAGE_DIR/
 6. **流式策略可插拔**：策略 A（固定窗口 + 回填）与策略 B（LocalAgreement）同协议；默认策略由 M2 对比实验决定（§6.3）。
 7. **结构化摘要**：`summaries.structured` 与模板 `output_mode` 为优化新增（§10.1）。
 8. **ASR 服务化**：M4 抽独立推理服务（§10.3）；M1–M3 仍用进程内适配器，接口保持一致。
+9. **存储子系统**：新增 `files` 注册表与 MinIO 对象存储（总设 §4.9）；原件/播放音频/导出分层留存，中间 WAV 即删。
 
 ---
 
@@ -929,3 +981,11 @@ STORAGE_DIR/
 - 时间存储一律 UTC，前端按本地时区展示。
 - pg_trgm 对 <3 字符查询不走索引，v1 接受。
 - 多观众加入策略维持「登录可见」；如需名单制，后续加 `session_members`。
+
+### 17.11 存储与文件约定
+
+- 所有非结构化对象必须经 `files` 登记与 BlobStore 读写，禁止业务代码直接拼磁盘路径（本地驱动也只是 BlobStore 的实现）。
+- 播放器只读 `playback_audio`（m4a 48kbps）；原件仅按权限下载；归一化 WAV 是中间产物，不入对象存储、成功即删。
+- 上传两段式（init → 预签名直传 → complete）；complete 校验大小与 sha256，失败 `UPLOAD_INCOMPLETE`。
+- 删除一律经 files（ref_count 引用计数）；清理任务只扫 files，不扫桶。
+- 版本快照上限：每 transcript 保留最近 50 版，锁定版本不参与清理（防止 JSONB 膨胀）。

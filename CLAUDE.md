@@ -6,9 +6,10 @@
 
 1. `docs/AlinkVoxScript-系统设计-v1.0.md` — 需求、架构、决策依据
 2. `docs/AlinkVoxScript-详细设计-v1.0.md` — **实现前必读 §17「复审补充约定」**：管线部署位置、并发上限、竞态、时钟、WS 鉴权与背压等硬约定
-3. `docs/AlinkVoxScript-开发计划-v1.0.md` — 任务拆分、顺序、估时（按任务 ID 执行）
-4. `docs/AlinkVoxScript-测试要求-v1.0.md` — 用例编号与覆盖率门槛
-5. `docs/AlinkVoxScript-冒烟与验收要求-v1.0.md` — 交付验收标准
+3. `docs/AlinkVoxScript-存储子系统设计-v1.0.md` — MinIO、files 注册表、生命周期与配额（M1 必读）
+4. `docs/AlinkVoxScript-开发计划-v1.0.md` — 任务拆分、顺序、估时（按任务 ID 执行）
+5. `docs/AlinkVoxScript-测试要求-v1.0.md` — 用例编号与覆盖率门槛
+6. `docs/AlinkVoxScript-冒烟与验收要求-v1.0.md` — 交付验收标准
 
 ## 铁律
 
@@ -16,13 +17,14 @@
 - **提交署名只使用仓库所有者本人**，不添加 `Co-Authored-By` 或任何共同作者行。
 - v1 明确不做：公开可见性、对外 REST API、自助注册、SRT/VTT 导出、视频硬字幕、原生客户端、字级时间戳。
 - 不复制 AGPL 系项目（Scriberr/Whishper 等）的代码，只借鉴思路；引入新依赖前登记许可证核查。
+- 非结构化数据（原件/播放音频/导出）必须经 `files` 注册表与 BlobStore 读写，禁止绕过直写磁盘路径。
 - 接口字段、表结构、实时参数变更必须同 PR 更新 `docs/` 对应章节。
 - 新增功能必须附单元或集成用例；关键模块（权限、实时管线、版本锁、留存）覆盖率 ≥ 85%，整体 ≥ 70%。
 
 ## 当前状态
 
 - 设计 v1.0 已收口，Sprint 0 脚手架已实现，本地验收见 `docs/reports/sprint-0.md`。
-- 下一步：M1-1（密码哈希与管理员初始化）；真实鉴权自 M1-2 起接通。GitHub Actions 工作流已配置，远端结果以分支 GitHub Actions 为准。
+- 下一步：**M1-11 存储子系统**（先于上传链路 M1-4/5），随后 M1-1 鉴权；真实鉴权自 M1-2 起接通。GitHub Actions 工作流已配置，远端结果以分支 GitHub Actions 为准。
 - 任务顺序与依赖见开发计划 §3，PR 描述中引用对应任务 ID（如 M2-12）。
 
 ## 分工
