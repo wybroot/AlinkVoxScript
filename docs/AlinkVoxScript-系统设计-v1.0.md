@@ -91,6 +91,7 @@ AlinkVoxScript（声笺）是一个面向团队内部使用的智能语音识别
 - 用量统计（时长、字数、引擎维度）
 - 审计日志（查看/编辑/分享/锁定等敏感操作）
 - 留存策略、摘要默认行为、文件上限等系统设置
+- 存储用量与配额（按类型/用户）、对象存储健康与磁盘水位
 
 ### 2.3 非功能需求
 
@@ -99,6 +100,7 @@ AlinkVoxScript（声笺）是一个面向团队内部使用的智能语音识别
 | 实时延迟 | 采集 → 采集端临时文本 ≤ 3s；采集 → 平板确认文本 ≤ 4s |
 | 实时并发 | 单会话观众端 ≥ 30；同时进行中的会话由 GPU 串行队列决定（见 8.1） |
 | 文件转写 | 2 小时音频在 GPU 上 ≤ 30 分钟（large-v3，含分离与否按实际） |
+| 存储 | MinIO（S3 兼容）对象存储；2TB 数据盘规划；原件 30 天/播放 90 天可配；每用户默认配额 10GB |
 | 隐私 | 私有部署、数据不出内网；引擎密钥加密存储；音频按策略清理 |
 | 可用性 | 单机 Docker Compose 部署；WS 断线自动重连并补拉历史 |
 | 浏览器要求 | HTTPS/WSS（局域网自签名证书可接受），现代 Chromium/Edge/Safari |
@@ -319,6 +321,7 @@ class ASREngine(Protocol):
 - 用量统计：按用户/日期汇总 `usage_records`（音频时长、字数、引擎、会话数）。
 - 审计日志：过滤（用户/动作/时间）、详情查看。
 - 系统设置：摘要默认行为、单文件时长上限、留存策略、会话可见范围策略。
+- 存储：按类型/用户的用量看板、配额设置、对象存储健康与磁盘水位告警。
 
 ### 4.11 鉴权与权限
 
@@ -409,7 +412,7 @@ class ASREngine(Protocol):
 
 **导出**
 - `POST /transcripts/{id}/export`（format=md|txt|docx|pdf，含选项）→ 任务
-- `GET /exports/{id}/download`（时效链接）
+- `GET /exports/{token}`（校验签名后 302 预签名，1h 有效）
 
 **文件夹/标签**
 - `GET/POST/PATCH/DELETE /folders`（parent_id、name、sort）
@@ -422,14 +425,15 @@ class ASREngine(Protocol):
 - `POST /live-sessions/{id}/stop`
 - `GET /live-sessions/{id}`（状态、当前段落 backlog）
 - `GET /live-sessions/{id}/segments?since_seq=`
-- WS：`/ws/capture/{id}?token=`（采集端）；`/ws/live/{id}?token=`（观众端）
+- WS：`/ws/capture/{id}`（采集端，令牌走 `Sec-WebSocket-Protocol: capture.<token>`）；`/ws/live/{id}`（观众端，`bearer.<base64url(jwt)>`）
 
 **管理后台（/api/admin）**
 - `GET/POST/PATCH /users`、`POST /users/{id}/reset-password`
 - `GET/POST/PATCH /engines`、`POST /engines/{id}/test`
 - `GET /stats/usage?from=&to=&group_by=`
 - `GET /audit-logs?actor=&action=&from=&to=`
-- `GET/PATCH /settings`
+- `GET /settings`；`PATCH /settings`
+- `GET /storage/stats`（存储用量、配额、磁盘水位）
 
 ### 6.2 WebSocket 协议
 

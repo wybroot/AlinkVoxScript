@@ -33,7 +33,7 @@
 | 对象 | 门槛 |
 |---|---|
 | 后端整体行覆盖率 | ≥ 70% |
-| 关键模块（权限、实时管线、版本锁、留存） | ≥ 85% |
+| 关键模块（权限、实时管线、版本锁、留存、存储） | ≥ 85% |
 | 前端关键组合式函数 | ≥ 70% |
 | PR 门禁 | lint + typecheck + 单测 + 核心集成用例全绿；覆盖率达门槛 |
 | 禁止行为 | 无断言测试、只测 happy path 的模块、跳过用例长期挂 `skip` |
@@ -281,7 +281,7 @@ jobs:
     - ruff check + ruff format --check
     - mypy app
     - pytest -m "not gpu and not slow" --cov=app --cov-fail-under=70
-    - 集成用例（testcontainers PG/Redis）
+    - 集成用例（testcontainers PG/Redis/MinIO）
   frontend:
     - eslint + vue-tsc
     - vitest run

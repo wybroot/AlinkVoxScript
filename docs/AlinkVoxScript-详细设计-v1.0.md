@@ -528,6 +528,7 @@ PUT /api/transcripts/{id}/segments
 | GET /stats/usage?from=&to=&group_by=user\|engine\|day | 用量聚合 |
 | GET /audit-logs?actor_id=&action=&from=&to=&page= | 审计 |
 | GET /settings；PATCH /settings | KV 系统设置（按 schema 校验） |
+| GET /storage/stats | 按 kind/用户用量、配额、磁盘水位 |
 
 ---
 
@@ -824,7 +825,7 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 - **段落编辑**：本地编辑态，脏标记；保存 → `PUT /segments`（带 base_version）；409 时提示「内容已被更新」并提供「加载最新」。
 - **观众端跟随**：`follow` ref 控制；用户向上滚动或点「暂停跟随」→ follow=false（仅本地）；「回到底部」→ 恢复。视频字号/主题 localStorage。
 - **WS 客户端**：单例封装，指数退避 1s→30s（带 jitter）；重连带 `since_seq`；心跳 15s；页面隐藏不主动断开。
-- **上传**：XHR 上传进度条；完成后跳详情页轮询 job（2s 间隔，失败停止并提示）。
+- **上传**：`POST /uploads/init` → 预签名 PUT（XHR 进度条，直传 MinIO）→ `complete` → 创建转写；完成后跳详情页轮询 job（2s 间隔，失败停止并提示）。`proxy` 模式下走 API 流式上传。
 - **移动端兼容（观众页）**：移动优先布局（320–1366px），`dvh` 与 `safe-area`，触控目标 ≥44px；常亮三级降级（Wake Lock → 静音视频 → 提示）；切后台回前台按 `since_seq` 重连补拉；长会话 DOM 保留最近 500 段、历史按需加载；二维码入场。
 
 ### 12.3 状态管理
@@ -980,6 +981,7 @@ voxnote/（或 STORAGE_DIR/）
 - PDF（weasyprint）容器必须安装 CJK 字体（`fonts-noto-cjk`），否则中文为方框；CI 增加一次中文 PDF 导出冒烟。
 - 时间存储一律 UTC，前端按本地时区展示。
 - pg_trgm 对 <3 字符查询不走索引，v1 接受。
+- MinIO 数据卷挂载独立数据盘并纳入备份（`mc mirror` + `pg_dump`）；容器镜像使用固定版本。
 - 多观众加入策略维持「登录可见」；如需名单制，后续加 `session_members`。
 
 ### 17.11 存储与文件约定
