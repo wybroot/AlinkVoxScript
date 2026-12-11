@@ -2,6 +2,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TZ=UTC
 ARG PIP_INDEX_URL=https://pypi.org/simple
 WORKDIR /app
+RUN apt-get update -qq && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY requirements.lock ./
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.lock
 COPY . .

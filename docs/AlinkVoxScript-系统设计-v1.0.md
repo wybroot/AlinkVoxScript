@@ -326,7 +326,7 @@ class ASREngine(Protocol):
 ### 4.11 鉴权与权限
 
 - JWT：access 15min + refresh 7d（轮换、可吊销，存 `refresh_tokens` 哈希）。
-- 密码：bcrypt；首次登录 `must_change_password`。
+- 密码：bcrypt（cost=12，随机盐）；新密码至少 8 个字符、UTF-8 最多 72 字节，不截断；首次登录 `must_change_password`。管理员通过 CLI 隐藏输入或标准输入初始化，不内置默认密码，重复初始化不重置已有账号。
 - 资源权限判定顺序：owner → transcript_members(edit/view) → 拒绝。
 - 采集令牌：会话内一次性+可轮换，只允许采集 WS 使用。
 - 审计：登录、创建/编辑/删除/分享/锁定/导出/后台配置均记录。
@@ -357,6 +357,9 @@ class ASREngine(Protocol):
 **live_sessions**：`id, host_id, title, status(idle|live|ending|ended|failed), engine_id, language, diarize, save_audio, folder_id, transcript_id(null), capture_token_hash, source_type(browser|agent|stream), started_at, ended_at`
 
 **files**：`id, owner_id, kind(upload_original|playback_audio|live_recording|export|attachment), transcript_id(null), live_session_id(null), storage(local|s3), object_key, mime, size_bytes, sha256, ref_count, duration_ms(null), status(pending|ready|deleted), expires_at(null), deleted_at(null)`；idx(owner_id,kind)、(owner_id,sha256)、(expires_at) where ready
+
+**file_references**：`id（上传用 upload_id）, file_id, owner_id, transcript_id(null), live_session_id(null), expires_at(null), released_at(null), created_at`。files 保持对象键唯一，去重直接复用记录；转写归属与逐引用留存由此表表达，files.ref_count 为未释放引用数、expires_at 为下一引用到期时间。配额按 owner 的唯一 ready 对象字节统计，pending 上传预留声明大小，原件清理不影响独立播放引用。已确认变更依据见 `reports/m1-11-design-change-proposal.md`。
+
 
 **summaries**：`id, transcript_id, template_id, template_snapshot(text), status, content_md, model, tokens_in, tokens_out, created_by`
 **summary_templates**：`id, name, prompt, is_builtin, updated_by`

@@ -82,6 +82,9 @@ fixtures/
 | U-AUTH-03 | 过期 access | 401 AUTH_TOKEN_INVALID |
 | U-AUTH-04 | refresh 轮换后旧 token 再用 | 401 AUTH_TOKEN_REVOKED，该用户全部 refresh 吊销 |
 | U-AUTH-05 | must_change_password 未改密访问业务接口 | 403 MUST_CHANGE_PASSWORD |
+| U-AUTH-06 | bcrypt 随机盐、UTF-8 72 字节边界、错误/损坏哈希 | 正确往返、不截断、非法输入不泄露明文；哈希/校验不阻塞事件循环 |
+| U-AUTH-07 | 管理员 CLI 种子（含并发、重复执行、名称冲突） | 仅创建一次；不重置活动管理员，不提权普通用户，不启用禁用账号 |
+| U-AUTH-08 | 管理员种子与凭据校验、CLI 标准输入 | 真库可验证凭据，首登标志保留；命令输出/错误不含密码或哈希 |
 | U-PERM-01~12 | 权限矩阵 12 个格子逐一生效（owner/edit/view/其他/admin） | 与详细设计 §11 一致 |
 | U-PERM-13 | 非成员访问他人转写 | 404（不泄露存在性） |
 
@@ -148,11 +151,11 @@ fixtures/
 | 编号 | 用例 | 期望 |
 |---|---|---|
 | U-STOR-01 | BlobStore local 与 s3 实现同一批操作 | put/get/range/delete 行为一致 |
-| U-STOR-02 | 同 owner 相同 sha256 重复上传 | 对象复用、ref_count 增加 |
+| U-STOR-02 | 同 owner 相同 sha256 重复上传，含并发/complete 重试 | 对象复用；不同 upload_id 各增一次引用，相同 upload_id 不重复增加；不跨 owner 去重 |
 | U-STOR-03 | 配额超限 init | 413 STORAGE_QUOTA_EXCEEDED |
 | U-STOR-04 | complete 时大小/哈希不符 | 409 UPLOAD_INCOMPLETE |
 | U-STOR-05 | 预签名 GET 过期 | 对象存储拒绝（403/401） |
-| U-STOR-06 | 原件到期清理 | 对象删除、files 置 deleted；播放音频与文本不受影响 |
+| U-STOR-06 | 多引用独立到期与反复清理、删除失败重试 | 每条引用只释放一次；最后一条释放才删除对象并置 deleted；后续引用、播放与文本不受影响 |
 | U-STOR-07 | 中间 WAV 生命周期 | 任务成功即删；失败保留 24h |
 | U-STOR-08 | 播放音频转码 | m4a 48kbps、ffprobe 可解析、时长与源一致 |
 
@@ -318,3 +321,5 @@ jobs:
 3. 冒烟清单中涉及该功能的项目全部通过；
 4. 缺陷清单中 S1/S2 清零；
 5. 测试证据（报告、截图、日志）归档在 PR 或里程碑报告中。
+
+M1-11 按存储设计 §15 验证服务层与真实驱动，I-15 的创建转写 HTTP 链路、I-16 的权限校验及 302 和 SM-26/27 页面流程随 M1-4/8/9、M4-7 联调；不得以服务测试代替其完整验收。

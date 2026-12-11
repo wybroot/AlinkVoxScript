@@ -72,15 +72,17 @@ Worker（转码→上传；清理任务）────────────�
 |---|---|
 | `owner_id` | 归属用户（配额与权限统计口径） |
 | `kind` | 上表五种类型 |
-| `transcript_id / live_session_id` | 归属关系（可空） |
+| `transcript_id / live_session_id` | 兼容字段；完整归属以 file_references 为准 |
 | `storage / object_key` | 后端类型与对象键，联合唯一 |
 | `mime / size_bytes / duration_ms` | 元数据 |
 | `sha256` | 去重与完整性校验 |
 | `ref_count` | 引用计数（去重复用） |
 | `status` | `pending / ready / deleted` |
-| `expires_at / deleted_at` | 生命周期 |
+| `expires_at / deleted_at` | 下一条引用到期时间 / 对象删除时间 |
 
 索引：`(owner_id, kind)`、`(transcript_id)`、`(owner_id, sha256)`、`(expires_at) WHERE status='ready'`。
+
+新增 `file_references`：`id`（上传使用 upload_id）、`file_id`、`owner_id`、`transcript_id/live_session_id`（可空）、`expires_at`、`released_at`、`created_at`；完整 DDL 见详细设计 §2.1。每条引用独立留存，released_at 保证释放幂等；files.ref_count 为未释放引用数，files.expires_at 为其中有期限引用的最早到期时间。
 
 **事实源原则**：`transcripts.audio_path` 降级为历史兼容字段，新逻辑一律通过 `files` 定位播放音频。
 
@@ -91,12 +93,16 @@ Worker（转码→上传；清理任务）────────────�
 ```python
 class BlobStore(Protocol):
     async def put_stream(self, key: str, stream: AsyncIterator[bytes], *, content_type: str) -> None: ...
-    async def get_stream(self, key: str) -> AsyncIterator[bytes]: ...
+    def get_stream(self, key: str, *, offset: int = 0, length: int = 0) -> AsyncIterator[bytes]: ...
     async def delete(self, key: str) -> None: ...
     async def presign_put(self, key: str, *, ttl: int = 900) -> str: ...
     async def presign_get(self, key: str, *, ttl: int = 3600) -> str: ...
     async def stat(self, key: str) -> BlobStat: ...
 ```
+
+`get_stream` 返回异步迭代器（调用时不 await，使用 async for），length=0 读到末尾；BlobStat 包含 size_bytes、content_type，缺失对象抛 FileNotFoundError。驱动异常归一为 STORAGE_BACKEND_UNAVAILABLE，不向客户端暴露凭据或对象存储原始响应。
+
+本地驱动签名地址 `/api/storage/local/{key}` 绑定方法、对象键、到期时间（HMAC-SHA256），GET/HEAD 支持 Range；业务权限先于签名校验，客户端 PUT 只写 incoming。S3 使用 SDK SigV4；内部 endpoint 与浏览器可达的 public endpoint 分开配置，禁止签名后替换 host。
 
 ### 6.2 REST
 
@@ -122,14 +128,19 @@ class BlobStore(Protocol):
 **去重**
 
 - 客户端计算 sha256（大文件流式计算）；`complete` 时服务端校验大小与哈希。
-- 同 `owner_id + sha256 + kind=upload_original` 且 `status=ready`：复用已有对象键，`ref_count += 1`，新记录指向同一对象（或直接复用记录，由实现选择，接口语义一致）。
-- 删除：`ref_count -= 1`，为 0 时删对象并置 `deleted`。
+- 同 `owner_id + sha256 + kind=upload_original` 且 `status=ready`：直接复用已有 files.id，新建 file_references，ref_count += 1；不跨 owner 去重。
+- complete 以引用 id=upload_id 保证幂等；首次成功时间决定该引用的 30 天期限，重试不续期、不增加引用数。
+- 原件先上传 incoming.<ext>，complete 从同一校验快照写 original.<ext>；客户端预签名不能改写最终对象。incoming 留 deleted 注册记录，PUT 到期后加 24h 由清理服务删除，不计 ready 用量。
+- 创建转写原子消费当前用户一条未绑定的有效上传引用；没有可用引用返回 409 FILE_REFERENCE_UNAVAILABLE。另建转写需再 init/complete，最终仍复用对象。
+- 删除/清理仅释放 released_at 为空的对应引用，重算 ref_count 与下一到期时间；最后一条引用释放才删对象并置 deleted。对象删除失败保留待释放状态，重试幂等；访问有效期按当前转写的引用判定。
+- 原件、播放、导出分别持有引用；更改原件期限不会释放播放引用。已存在引用的期限不会随系统默认值改变而自动重算（后台调整存量规则在 M4 实现）。
 
 ## 8. 配额、监控与告警
 
+- 同 owner 的配额预留、complete 去重与引用释放串行化；ready 唯一对象按实际字节计费，未到期 pending 预留声明字节。单次上限 max_upload_mb=2048（MiB）。
 - 每用户配额 `storage_quota_gb`（默认 10GB，后台可调）；`init` 时校验，超限 `413 STORAGE_QUOTA_EXCEEDED`。
 - 后台存储看板：按 kind 的用量与趋势、配额 TOP、MinIO 磁盘剩余。
-- 磁盘水位：80% 后台横幅 + 告警日志；90% 拒绝新上传（`STORAGE_BACKEND_UNAVAILABLE` 或配额错误，按实现选一，需在实现文档注明）。
+- 磁盘水位：80% 后台横幅 + 告警日志；90% 拒绝新上传（`STORAGE_BACKEND_UNAVAILABLE` 或配额错误，本实现选择 STORAGE_BACKEND_UNAVAILABLE）。
 - 每日孤儿巡检：对象存在但无 `files` 记录超 24h → 告警，不自动删除。
 
 ## 9. 部署（MinIO）
@@ -186,10 +197,11 @@ services:
 | UPLOAD_NOT_FOUND | 404 | 上传会话不存在 |
 | UPLOAD_INCOMPLETE | 409 | 上传未完成或校验失败 |
 | FILE_EXPIRED | 410 | 文件已过期清理 |
+| FILE_REFERENCE_UNAVAILABLE | 409 | 没有可用于创建转写的空闲上传引用 |
 
 设置项（`system_settings`）：`storage_quota_gb=10`、`original_retention_days=30`、`playback_retention_days=90`、`export_retention_days=7`、`upload_mode=direct`。
 
-环境变量：`STORAGE_BACKEND`、`S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`PRESIGN_PUT_TTL_SECONDS`、`PRESIGN_GET_TTL_SECONDS`。
+环境变量：`STORAGE_BACKEND`、`STORAGE_CAPACITY_DIR`（S3 同盘只读挂载；未配容量为未知）、`S3_PUBLIC_ENDPOINT`（浏览器可达 origin）、`S3_ENDPOINT`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`PRESIGN_PUT_TTL_SECONDS`、`PRESIGN_GET_TTL_SECONDS`。
 
 ## 13. 测试与验收
 
@@ -203,3 +215,11 @@ services:
 - 多租户配额与计费：v1 单组织，按用户配额即可。
 - 视频原件是否按 mime 更短留存（如 14 天）：先统一 30 天，后台可调。
 - 冷归档（NAS/磁带）与合规留存：v2 评估。
+
+## 15. M1-11 实施边界（已确认）
+
+M1-11 交付驱动、注册表/引用表、两段式上传与绑定服务、转码与临时 WAV 生命周期、配额统计、手动清理 CLI。为保留完整外键，迁移提前创建详细设计已有的 folders/transcripts/live_sessions、system_settings、audit_logs，不提前开放业务 API。
+
+M1-4 接入 init/content/complete 的鉴权 API 与 ffprobe 上传校验；M1-8 接入完整成员权限与播放 302；M4-7 提供统计看板，M4-9 接入定时清理与孤儿告警。M1-11 使用服务调用 + 真实 PUT/GET 验证存储能力，不将这些后续任务的页面或接口宣称验收通过。
+
+开发 MinIO 固定官方镜像摘要，端口 59000/59001（可通过 MINIO_PORT/MINIO_CONSOLE_PORT 覆盖），私有桶 voxnote，独立持久卷。CORS 显式允许开发前端 Origin；生产使用实际前端 Origin。原始测试报告只存 .artifacts/ 或 CI artifact。

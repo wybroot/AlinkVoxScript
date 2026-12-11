@@ -1,4 +1,4 @@
-name: Sprint 0 checks
+name: CI
 on: [push, pull_request]
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
       SECRET_KEY: ci-only-key-at-least-thirty-two-bytes
       DATABASE_URL: postgresql+asyncpg://alinkvoxscript:test-password@localhost:5432/alinkvoxscript
       REDIS_URL: redis://localhost:6379/0
+      S3_ENDPOINT: http://localhost:59000
+      S3_PUBLIC_ENDPOINT: http://localhost:59000
     defaults:
       run:
         working-directory: backend
@@ -37,10 +39,44 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.lock
       - run: pip install -r requirements.lock
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Start MinIO
+        run: |
+          docker run -d --name storage-test -p 127.0.0.1:59000:9000 \
+            -e MINIO_ROOT_USER=minio-dev -e MINIO_ROOT_PASSWORD=minio-dev-password \
+            --health-cmd 'curl -f http://localhost:9000/minio/health/live' \
+            --health-interval 2s --health-timeout 2s --health-retries 30 \
+            minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e server /data
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://localhost:59000/minio/health/live; then exit 0; fi
+            sleep 2
+          done
+          docker logs storage-test
+          exit 1
       - run: ruff check . && ruff format --check .
       - run: mypy app
       - run: alembic upgrade head && alembic check
       - run: pytest -m "not gpu and not slow" --cov=app --cov-fail-under=70 --cov-report=xml --junitxml=junit.xml
+      - name: Storage coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'api/storage.py', 'services/media.py', 'services/storage/blob.py', 'services/storage/service.py', 'services/storage/cli.py', 'services/storage/initialize.py'}
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
+      - name: Credentials coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'core/security.py', 'services/auth.py', 'services/users.py', 'cli.py'}
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

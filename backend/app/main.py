@@ -7,10 +7,12 @@ from fastapi import FastAPI, Request, Response
 from redis.asyncio import Redis
 
 from app.api.health import router as health_router
+from app.api.storage import router as storage_router
 from app.core.config import Settings, get_settings
 from app.core.db import create_engine
 from app.core.errors import ErrorCode, error_response, register_error_handlers
 from app.core.logging import configure_logging
+from app.services.storage.blob import create_stores
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -32,6 +34,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await app.state.engine.dispose()
 
     app = FastAPI(title="AlinkVoxScript 声笺", version="0.0.1", lifespan=lifespan)
+    app.state.blob_stores = create_stores(settings)
     register_error_handlers(app)
 
     @app.middleware("http")
@@ -56,4 +59,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     app.include_router(health_router)
+    app.include_router(storage_router)
     return app

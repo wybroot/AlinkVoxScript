@@ -254,6 +254,24 @@ CREATE INDEX idx_files_transcript ON files(transcript_id);
 CREATE INDEX idx_files_sha ON files(owner_id, sha256);
 CREATE INDEX idx_files_expiry ON files(expires_at) WHERE status = 'ready';
 
+-- 一次上传/产物持有一个引用；去重后多条引用指向同一个 files 对象。
+CREATE TABLE file_references (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), -- 上传使用 upload_id，保证 complete 幂等
+  file_id uuid NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+  owner_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  transcript_id uuid REFERENCES transcripts(id) ON DELETE SET NULL,
+  live_session_id uuid REFERENCES live_sessions(id) ON DELETE SET NULL,
+  expires_at timestamptz,
+  released_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_file_refs_file ON file_references(file_id);
+CREATE INDEX idx_file_refs_owner ON file_references(owner_id);
+CREATE INDEX idx_file_refs_transcript ON file_references(transcript_id);
+CREATE INDEX idx_file_refs_live ON file_references(live_session_id);
+CREATE INDEX idx_file_refs_expiry ON file_references(expires_at) WHERE released_at IS NULL;
+
+
 CREATE TABLE summary_templates (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name varchar(64) NOT NULL UNIQUE,
@@ -359,6 +377,12 @@ CREATE TABLE system_settings (
 
 ### 2.2 约定与约束说明
 
+- 去重直接复用 files 记录；业务关联与独立留存以 `file_references` 为准。`files.transcript_id/live_session_id` 仅兼容保留，不作为完整关联来源。
+- `files.ref_count` 为未释放引用数；ready 对象的 `expires_at` 是未释放且有期限引用的最早到期时间，用于清理调度。具体访问有效期以引用为准。
+- 同一 owner 的上传、引用绑定/释放与产物登记先锁 users 行；多用户清理按 owner UUID 排序加锁，避免配额与去重并发竞态。
+- M1-11 的迁移提前建立 files 外键所需 folders/transcripts/live_sessions 完整设计表，以及存储设置/审计表；对应业务 API 仍按各任务实施。
+
+
 - 引擎引用不设外键：引擎删除后历史记录保留 `engine_id` 原值，展示为「已删除引擎」。
 - 快照 JSONB 结构：`{ "segments": [{id,seq,start_ms,end_ms,text,speaker_label,confidence,revised}], "speakers": [{label,display_name,color}], "locked": bool }`（快照内理论使用 `speaker_label` 二义唯一，避免跨表 id）。
 - 软删除仅 `transcripts.deleted_at`；列表、详情默认过滤。
@@ -420,6 +444,7 @@ CREATE TABLE system_settings (
 | CAPTURE_TOKEN_INVALID | 401 | 采集令牌错误或已被占用 |
 | SESSION_CAPTURE_BUSY | 409 | 已有活跃采集端（30s 宽限内除外） |
 | RATE_LIMITED | 429 | 登录/接口限流 |
+| FILE_REFERENCE_UNAVAILABLE | 409 | 没有可用于创建转写的空闲上传引用 |
 | INTERNAL_ERROR | 500 | 未捕获异常（记录 trace id） |
 
 ### 3.4 时间与标识
@@ -449,6 +474,18 @@ CREATE TABLE system_settings (
 
 登录限流：同用户名+IP 5 次失败/5 分钟 → 429，审计 `auth.login_failed`。
 
+#### M1-1 密码与初始化约定
+
+- 用户模型与 users DDL 沿用 Sprint 0，无新增表结构。密码使用 pyca/bcrypt 的 `$2b$` 格式，cost=12；每次哈希使用随机盐。哈希与校验在线程中执行，不阻塞异步事件循环。
+- 设置新密码至少 8 个字符，UTF-8 编码最多 72 字节且不含 NUL；不静默截断、不预哈希后伪装成原 bcrypt。非法新密码返回 VALIDATION_ERROR，校验非法输入或损坏哈希视为凭据不匹配。
+- 凭据服务将用户名不存在/密码错误统一为 AUTH_INVALID_CREDENTIALS；不存在用户也执行同成本占位 bcrypt 校验。密码正确后才检查 disabled，返回 ACCOUNT_DISABLED；must_change_password 不阻止验证登录凭据，M1-2 限制后续业务访问。
+- 管理员初始化：`python -m app.cli seed-admin --username <name> --display-name <name>`。默认通过终端隐藏输入并确认；`--password-stdin` 从标准输入读取一行，去掉一个末尾换行，保留密码中的空格；不提供密码命令参数或默认管理员密码。
+- username/display_name 为 1–64 个字符且不全为空白，不含控制字符；username 不接受两端空白，不自动大小写转换。
+- 种子创建 role=admin、status=active、must_change_password=true；同名活动管理员重复执行返回原 id、created=false，不改密码、显示名或首登标志。同名普通用户或禁用管理员返回 VERSION_CONFLICT，不提权、不启用账号。
+- 数据库唯一用户名约束与 ON CONFLICT 保证并发初始化只创建一次；CLI 事务成功提交后才报告创建成功，失败不输出密码、哈希、连接串或原始异常。
+- M1-1 的“种子管理员可登录”先通过真实数据库凭据校验服务验收；/api/auth/login 的双 token、限流、审计与首登改密闭环由 M1-2 接通，不增加临时登录接口。
+
+
 ### 4.2 转写 `/api/transcripts`
 
 | 方法/路径 | 说明 |
@@ -472,6 +509,8 @@ CREATE TABLE system_settings (
 | PUT /{id}/tags | `{tag_ids:[...]}` |
 
 上传校验：扩展名白名单（mp3/wav/m4a/aac/flac/ogg/mp4/mov/mkv/avi）+ ffprobe 可解析出音频流；超限 413；配额不足 413 `STORAGE_QUOTA_EXCEEDED`。
+
+同一 file_id 创建转写时，原子绑定当前 owner 一条未绑定、未释放、未到期的上传引用；没有可用引用返回 409 FILE_REFERENCE_UNAVAILABLE。另建转写须再次 init/complete，去重后不增加原件物理用量。
 
 两段式上传：`POST /api/uploads/init`（filename/size/sha256/content_type）→ 客户端用预签名 URL 直传 MinIO → `POST /api/uploads/{id}/complete`（校验大小/哈希）→ `POST /api/transcripts {file_id}`；`upload_mode=proxy` 时由 API 流式转存。
 
@@ -850,6 +889,8 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 | STORAGE_BACKEND | local / s3（生产默认 s3） |
 | STORAGE_DIR | 本地驱动根目录与临时目录（默认 /data） |
 | S3_ENDPOINT | MinIO 地址（如 http://minio:9000） |
+| S3_PUBLIC_ENDPOINT | 浏览器可达的 S3 origin；内部 S3_ENDPOINT 供服务调用，不在签名后替换域名 |
+| STORAGE_CAPACITY_DIR | 可选的 S3 数据盘只读挂载路径；未配置则磁盘容量返回未知，禁止用 API 临时盘冒充 S3 容量 |
 | S3_BUCKET | 默认 voxnote |
 | S3_ACCESS_KEY / S3_SECRET_KEY | 对象存储凭据 |
 | PRESIGN_PUT_TTL_SECONDS | 默认 900 |
@@ -870,6 +911,7 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 | storage_quota_gb | 10 | 每用户存储配额（GB） |
 | original_retention_days | 30 | 上传原件留存天数 |
 | playback_retention_days | 90 | 播放音频留存天数（含 live_recording） |
+| max_upload_mb | 2048 | 单次上传上限（MiB）；同时受用户配额约束 |
 | upload_mode | "direct" | direct（预签名直传）/ proxy（API 转存） |
 | export_retention_days | 7 | 导出产物保留天数 |
 | live_default_save_audio | true | 实时会话默认是否留存音频 |
@@ -896,8 +938,10 @@ voxnote/（或 STORAGE_DIR/）
 
 中间文件（`tmp/`、normalized WAV）只落本地临时目录，不进入对象存储。
 
+上传先写 `uploads/{yyyy}/{mm}/{upload_id}/incoming.<ext>`，complete 将同一份经过大小/哈希校验的快照写入 `original.<ext>`，最终对象不签发客户端 PUT。incoming 对象保留 deleted 注册记录，预签名到期后再等待 24h 清理，以支持 complete 回滚重试并避免未过期 PUT 改写原件。ready 对象用量不包含 staging；未到期 pending 按声明字节预留配额。
+
 清理任务（Celery beat，每小时）：
-- 扫描 `files`：`status='ready' AND expires_at < now()` → 删除对象、`status='deleted'`、处理 ref_count，写审计 `storage.cleanup`。
+- 扫描 `files`：`status='ready' AND expires_at < now()` → 仅释放已到期且尚未释放的 file_references，重算 ref_count 与下一到期时间。最后一条引用释放后才删对象并置 deleted，写审计 `storage.cleanup`；对象删除失败不提交引用释放，重试删除须幂等。
 - 中间 WAV：任务成功即删；失败保留 24h 后清理。
 - `tmp/` 超 24h 删除。
 - 孤儿对象巡检（每日）：对象存在但无 files 记录超 24h → 告警，不自动删除。
@@ -989,5 +1033,5 @@ voxnote/（或 STORAGE_DIR/）
 - 所有非结构化对象必须经 `files` 登记与 BlobStore 读写，禁止业务代码直接拼磁盘路径（本地驱动也只是 BlobStore 的实现）。
 - 播放器只读 `playback_audio`（m4a 48kbps）；原件仅按权限下载；归一化 WAV 是中间产物，不入对象存储、成功即删。
 - 上传两段式（init → 预签名直传 → complete）；complete 校验大小与 sha256，失败 `UPLOAD_INCOMPLETE`。
-- 删除一律经 files（ref_count 引用计数）；清理任务只扫 files，不扫桶。
+- 删除经 files + file_references：每条引用只释放一次，最后一条释放才删对象；清理以 files 到期索引定位，再释放到期引用，不扫桶。
 - 版本快照上限：每 transcript 保留最近 50 版，锁定版本不参与清理（防止 JSONB 膨胀）。
