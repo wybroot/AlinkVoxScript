@@ -10,14 +10,45 @@ dc() {
     if [[ ${VOX_GPU:-0} = 1 ]]; then flags+=(-f docker-compose.gpu.yml); fi
     docker compose --env-file "$VOX_STATE/config.env" "${flags[@]}" "$@"
 }
+if [[ ${1:-} == check ]]; then
+    dc config --quiet
+    running=$(dc ps --status running --format '{{.Service}}:{{.Health}}')
+    for service in postgres redis minio api worker beat web; do
+        expected=healthy
+        if [[ "$service" = beat ]]; then expected=""; fi
+        grep -Fxq "$service:$expected" <<< "$running" || { echo "$service 未运行或未就绪" >&2; exit 1; }
+    done
+    dc exec -T web wget --no-check-certificate -qO- https://127.0.0.1/healthz
+    echo
+    dc exec -T api alembic check
+    dc exec -T api python -m app.preflight
+    exit
+fi
+require_idle() {
+    local busy
+    busy=$(dc exec -T postgres psql -X -U vox -Atc "SELECT EXISTS(SELECT FROM jobs WHERE status IN ('running','queued')) OR EXISTS(SELECT FROM live_sessions WHERE status IN ('live','ending'))")
+    [[ "$busy" = f ]] || { echo "存在活跃会话或作业，稍后重试" >&2; exit 1; }
+}
 if [[ ${1:-} == backup ]]; then
     out=${2:?provide an absolute path to a new backup directory}
-    [[ "$out" = /* && "$out" != "$VOX_STATE/objects"* ]]
+    [[ "$out" = /* ]] || exit 2
+    out=$(realpath -m "$out")
+    state=$(realpath "$VOX_STATE")
+    [[ "$out/" != "$state/"* ]] || { echo "备份必须位于状态目录之外" >&2; exit 2; }
+    exec 9>"$state/.backup.lock"
+    flock -n 9 || { echo "已有备份在运行" >&2; exit 1; }
+    require_idle
+    running=$(dc ps --status running --services)
+    resume=()
+    for service in minio worker api beat web; do
+        if grep -qx "$service" <<< "$running"; then resume+=("$service"); fi
+    done
     mkdir -m 700 "$out"
-    busy=$(dc exec -T postgres psql -U vox -Atc "SELECT EXISTS(SELECT FROM jobs WHERE status IN ('running','queued')) OR EXISTS(SELECT FROM live_sessions WHERE status IN ('live','ending'))")
-    [[ "$busy" = f ]] || { echo "存在活跃会话或作业，稍后重试" >&2; exit 1; }
-    trap 'dc start minio api worker beat web' EXIT
-    dc stop web beat api worker minio
+    trap 'if ((${#resume[@]})); then dc start "${resume[@]}"; fi' EXIT
+    dc stop web beat
+    require_idle
+    dc stop api worker minio
+    require_idle
     dc exec -T postgres pg_dump -U vox -Fc vox > "$out/vox.dump"
     tar -C "$VOX_STATE" -cf "$out/files.tar" objects config.env tls
     (cd "$out" && sha256sum vox.dump files.tar > SHA256SUMS)
@@ -47,6 +78,12 @@ fi
 if ! grep -q '^ASR_SERVICE_TOKEN=' "$cfg"; then
     printf 'ASR_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)" >> "$cfg"
 fi
+if ! grep -q '^MINIO_APP_USER=' "$cfg"; then
+    printf 'MINIO_APP_USER=app%s\n' "$(openssl rand -hex 8)" >> "$cfg"
+fi
+if ! grep -q '^MINIO_APP_PASSWORD=' "$cfg"; then
+    printf 'MINIO_APP_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> "$cfg"
+fi
 if [[ ! -e "$VOX_STATE/tls/server.key" && ! -e "$VOX_STATE/tls/server.crt" ]]; then
     host=$(sed -n 's|^PUBLIC_URL=https://\([^:]*\).*|\1|p' "$cfg")
     san=DNS
@@ -59,7 +96,7 @@ dc build api web
 dc up -d --wait postgres redis minio
 dc run --rm -T --no-deps --user 0 api chown 10001:10001 /data
 dc run --rm -T --no-deps api alembic upgrade head
-dc run --rm -T --no-deps api python -m app.services.storage.initialize
+dc run --rm -T --no-deps storage-init
 dc run --rm -T --no-deps api python -m app.cli seed-admin --username admin --display-name 管理员 --password-stdin < "$VOX_STATE/admin.password"
 dc run --rm -T --no-deps api python -m app.services.engines --provider faster_whisper --model "${VOX_MODEL:-large-v3}"
 dc up -d --no-build --wait

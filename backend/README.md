@@ -2,7 +2,7 @@
 
 FastAPI 后端。启动、迁移与检查命令见根目录 README。业务功能按 M1–M4 实现。
 
-详见[根目录快速开始](../README.md#快速开始sprint-0)与[验收报告](../docs/reports/sprint-0.md)。
+详见[根目录快速开始](../README.md#开发环境快速开始)与[交付核对](../docs/reports/release-readiness.md)。
 
 ## M1-11 存储底座
 
@@ -136,9 +136,9 @@ M1-5 提供运行基础与任务查询接口，实际转写创建 / ASR 处理�
 
 ```bash
 # 仓库根目录；准备阶段临时将模型卷挂为可写，正常 API / worker 仍只读
-docker compose -f deploy/docker-compose.dev.yml run --rm --no-deps \
-  --volume alinkvoxscript-dev_whisper_models:/models api python -c \
-  'from huggingface_hub import snapshot_download; snapshot_download("Systran/faster-whisper-large-v3", local_dir="/models/large-v3", allow_patterns=["model.bin", "config.json", "tokenizer.json", "vocabulary.*", "preprocessor_config.json"])'
+docker compose -f deploy/docker-compose.dev.yml run --rm --no-deps --user 0 \
+  --volume alinkvoxscript-dev_whisper_models:/write-models api python -c \
+  'from huggingface_hub import snapshot_download; snapshot_download("Systran/faster-whisper-large-v3", local_dir="/write-models/large-v3", allow_patterns=["model.bin", "config.json", "tokenizer.json", "vocabulary.*", "preprocessor_config.json"])'
 ```
 
 本机无 GPU 时可将仓库和目录名改为 faster-whisper-tiny / tiny 做 CPU 冒烟。CUDA 部署需要上游指定的 CUDA 12 / cuBLAS / cuDNN 9，当前开发镜像仅验收 CPU；生产 GPU 镜像归后续部署任务。模型权重与包的许可证分别登记于依赖清单。

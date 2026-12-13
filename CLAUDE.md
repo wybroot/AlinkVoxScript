@@ -46,7 +46,7 @@
 - M4-12～15 已实现 HTTPS 部署、备份恢复、独立推理与结构化摘要，迁移 0013。见 `docs/operations.md` 和 `docs/reports/m4-15.md`。下一步核对 M4 里程碑验收缺项；中文 large-v3、GPU 性能、真实双人样本与调音台仍待对应环境，M5 属可选范围。
 - M5-1～5 已接入网络流、FunASR 实时窗口、大屏、粤语及热词，完成在线说话人聚类预研。RTSP 长测和投屏浏览器自测通过，真实模型对比 A5-2 待验；见 `docs/reports/m5.md`。
 - 任务顺序与依赖见开发计划 §3，PR 描述中引用对应任务 ID（如 M2-12）。
-- 交付核对：0013 重启与独立恢复、CI 覆盖率和待验项见 `docs/reports/release-readiness.md`。尚未正式发布。
+- 交付核对：0014 重启与独立恢复、CI 覆盖率和待验项见 `docs/reports/release-readiness.md`。v0.0.1 为试用版本，未完成生产验收。
 
 ## 分工
 
@@ -84,12 +84,13 @@ docker compose -f deploy/docker-compose.dev.yml exec api mypy app
 docker compose -f deploy/docker-compose.dev.yml exec api pytest --cov=app --cov-fail-under=70
 # 验证迁移与模型一致
 docker compose -f deploy/docker-compose.dev.yml exec api alembic check
-# 前端检查与构建（容器 Node 20）
-docker compose -f deploy/docker-compose.dev.yml exec frontend npm run lint
-docker compose -f deploy/docker-compose.dev.yml exec frontend npm run format:check
-docker compose -f deploy/docker-compose.dev.yml exec frontend npm run typecheck
-docker compose -f deploy/docker-compose.dev.yml exec frontend npm test
-docker compose -f deploy/docker-compose.dev.yml exec frontend npm run build
+# 前端检查与构建（开发机 Node 20.19+，运行中的 frontend 容器为 Nginx）
+npm --prefix frontend ci
+npm --prefix frontend run lint
+npm --prefix frontend run format:check
+npm --prefix frontend run typecheck
+npm --prefix frontend test
+npm --prefix frontend run build
 ```
 
 数据库集成测试创建并清理 `sprint0_test_<uuid>` 独立数据库，需要开发数据库账号具有 CREATEDB 权限，不回退开发库。`alembic downgrade base` 是清空用户表的破坏性操作，仅在空测试库演练。

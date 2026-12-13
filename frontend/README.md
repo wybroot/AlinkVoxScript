@@ -2,7 +2,7 @@
 
 Vue 3 工作台。启动和检查命令见根目录 README。
 
-详见[根目录快速开始](../README.md#快速开始sprint-0)与[验收报告](../docs/reports/sprint-0.md)。
+详见[根目录快速开始](../README.md#开发环境快速开始)与[交付核对](../docs/reports/release-readiness.md)。
 
 M1 工作台已接真实 API：管理员创建账号→登录→首登改密→上传文件→自动出稿→点段跳转。中文/英语可选；默认引擎必须由后端 seed CLI 初始化，离线模型准备见 backend/README.md。上传逐块计算 SHA-256，原生播放器用鉴权后签名地址支持 Range。
 

@@ -46,7 +46,7 @@ jobs:
             -e MINIO_ROOT_USER=minio-dev -e MINIO_ROOT_PASSWORD=minio-dev-password \
             --health-cmd 'curl -f http://localhost:9000/minio/health/live' \
             --health-interval 2s --health-timeout 2s --health-retries 30 \
-            minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e server /data
+            ghcr.io/projekt-manager-org/minio@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2 server /data
           for attempt in $(seq 1 30); do
             if curl -fsS http://localhost:59000/minio/health/live; then exit 0; fi
             sleep 2

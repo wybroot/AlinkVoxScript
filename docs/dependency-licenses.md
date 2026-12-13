@@ -38,7 +38,7 @@ Redis 固定 7.2 系列，避免浮动 `redis:7` 切换到不同许可；数据�
 
 - MinIO Python SDK（`minio==7.2.20`）：Apache-2.0，依据 https://github.com/minio/minio-py/blob/master/LICENSE 。通过线程调用同步 SDK，业务层保持异步流接口。
 - SDK 传递依赖实际元数据核查：argon2-cffi / bindings 为 MIT，cffi 为 MIT-0，pycparser 为 BSD-3-Clause，urllib3 为 MIT，pycryptodome 为 BSD-2-Clause AND Unlicense AND MIT。版本见 Python 许可 TSV；certifi 沿用已登记 MPL-2.0，不修改源文件，分发保留许可与源码链接。
-- MinIO Server：设计指定的独立 S3 服务，AGPL-3.0，依据 https://github.com/minio/minio/blob/master/LICENSE 。仅运行官方镜像，不复制或修改其源代码；部署分发须保留上游许可与源码获取地址。SDK 许可与服务端许可分别登记。
+- MinIO Server：独立 S3 服务，[AGPL-3.0 与对应源码](https://github.com/minio/minio/tree/RELEASE.2025-09-07T16-13-09Z)。v0.0.1 使用[第三方镜像归档](https://github.com/Projekt-Manager-Org/minio-mirror)，固定为 `ghcr.io/projekt-manager-org/minio@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2`。已在 linux/amd64 比对原镜像 `minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e`，9 层 RootFS 和 Config 均一致。部署分发须保留上游许可与源码获取地址。SDK 许可与服务端许可分别登记。
 - FFmpeg：使用 Debian 发行包（GPL-2.0-or-later，具体构建配置通过 `ffmpeg -buildconf` 查看），仅通过子进程调用；https://ffmpeg.org/legal.html 。开发镜像保留发行包许可，提供 Debian 对应源码包获取途径；不链接 FFmpeg 库到应用代码。
 
 - 版本与许可逐包清单：[Python](reports/licenses-python.tsv)、[npm](reports/licenses-npm.tsv)（包含锁文件中各平台的可选依赖）。直接依赖按上表登记，实际许可以发行包 SPDX / license 字段为证据。

@@ -24,7 +24,7 @@
 - 前端：3/3 通过。本地原始报告：`.artifacts/sprint-0/sprint-0-frontend-junit.xml`。Node 20 容器的 lint、格式、类型、测试、生产构建均通过；构建入口 JS 约 398 kB（gzip 约 133 kB）。
 - 浏览器：本地检查结果与截图：`.artifacts/sprint-0/sprint-0-browser.json`、`sprint-0-login.png`、`sprint-0-workbench.png`（同目录）。覆盖未登录跳转、模拟登录契约成功进入工作台、刷新持久化、首登改密守卫、无页面运行错误。
 - 许可：[登记与结论](../dependency-licenses.md)、[Python 清单](licenses-python.tsv)、[npm 锁文件清单](licenses-npm.tsv)。npm 安装审计 0 项漏洞。
-- 复现命令见 [快速开始](../../README.md#快速开始sprint-0)。集成测试使用项目专用真实 PostgreSQL/Redis；CI 骨架使用 Actions service containers。后续业务/WS 集成套件按测试文档扩展 testcontainers。
+- 复现命令见 [快速开始](../../README.md#开发环境快速开始)。集成测试使用项目专用真实 PostgreSQL/Redis；CI 骨架使用 Actions service containers。后续业务/WS 集成套件按测试文档扩展 testcontainers。
 
 ## 边界与后续
 
