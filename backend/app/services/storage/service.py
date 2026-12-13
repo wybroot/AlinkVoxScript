@@ -2,10 +2,10 @@ import asyncio
 import hashlib
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any
 from uuid import UUID, uuid4
 
 import structlog
@@ -18,6 +18,7 @@ from app.models import (
     AuditLog,
     File,
     FileReference,
+    Job,
     LiveSession,
     SystemSetting,
     Transcript,
@@ -33,11 +34,12 @@ DEFAULTS: dict[str, Any] = {
     "export_retention_days": 7,
     "upload_mode": "direct",
     "max_upload_mb": 2048,
+    "file_max_hours": None,
 }
 EXTENSIONS = {"mp3", "wav", "m4a", "aac", "flac", "ogg", "mp4", "mov", "mkv", "avi"}
 
 
-async def file_chunks(source: BinaryIO) -> AsyncIterator[bytes]:
+async def file_chunks(source: IO[bytes]) -> AsyncIterator[bytes]:
     await asyncio.to_thread(source.seek, 0)
     while chunk := await asyncio.to_thread(source.read, CHUNK):
         yield chunk
@@ -224,7 +226,13 @@ class StorageService:
             content_type=record.mime or "application/octet-stream",
         )
 
-    async def complete_upload(self, owner: UUID, upload_id: UUID) -> UUID:
+    async def complete_upload(
+        self,
+        owner: UUID,
+        upload_id: UUID,
+        *,
+        validate: Callable[[Path], Awaitable[None]] | None = None,
+    ) -> UUID:
         await self.lock_owner(owner)
         receipt = await self.db.get(FileReference, upload_id, populate_existing=True)
         if receipt is not None and receipt.owner_id == owner:
@@ -237,7 +245,9 @@ class StorageService:
                 raise AppError(ErrorCode.UPLOAD_INCOMPLETE, "文件大小不符")
             # Freeze the bytes we verify; a client may overwrite a staging key
             # using an unexpired PUT URL while complete is running.
-            with tempfile.TemporaryFile() as verified:
+            with tempfile.NamedTemporaryFile(
+                suffix=Path(record.object_key).suffix
+            ) as verified:
                 digest = hashlib.sha256()
                 size = 0
                 async for chunk in store.get_stream(record.object_key):
@@ -250,6 +260,9 @@ class StorageService:
                     raise AppError(
                         ErrorCode.UPLOAD_INCOMPLETE, "文件大小或 SHA-256 不符"
                     )
+                if validate is not None:
+                    await asyncio.to_thread(verified.flush)
+                    await validate(Path(verified.name))
                 existing = await self.db.scalar(
                     select(File).where(
                         File.owner_id == owner,
@@ -260,8 +273,10 @@ class StorageService:
                     )
                 )
                 now = datetime.now(UTC)
-                expires = now + timedelta(
-                    days=int(await self.policy("original_retention_days"))
+                days = int(await self.policy("original_retention_days"))
+                # Zero-day uploads still need a window to bind the next request.
+                expires = now + (
+                    timedelta(days=days) if days else timedelta(minutes=15)
                 )
                 if existing is not None:
                     target = existing
@@ -287,7 +302,7 @@ class StorageService:
                     key = record.object_key.replace("/incoming.", "/original.")
                     await store.put_stream(
                         key,
-                        file_chunks(verified),
+                        file_chunks(verified.file),
                         content_type=record.mime or "application/octet-stream",
                     )
                     # Free the unique staging key before inserting its tombstone.
@@ -346,6 +361,13 @@ class StorageService:
         if reference is None:
             raise AppError(ErrorCode.FILE_REFERENCE_UNAVAILABLE, "没有可用的上传引用")
         reference.transcript_id = transcript_id
+        if await self.policy("original_retention_days") == 0:
+            reference.expires_at = datetime.now(UTC)
+            target = await self.db.get(File, file_id)
+            assert target is not None
+            target.expires_at = min(
+                target.expires_at or reference.expires_at, reference.expires_at
+            )
         await self.db.flush()
         return reference
 
@@ -567,7 +589,9 @@ class StorageService:
         await self.db.flush()
         return True
 
-    async def cleanup(self, *, now: datetime | None = None) -> int:
+    async def cleanup(
+        self, *, now: datetime | None = None, dry_run: bool = False
+    ) -> int:
         now = now or datetime.now(UTC)
         # Acquire owner locks in one global order before touching any objects.
         owners = list(
@@ -599,12 +623,25 @@ class StorageService:
                         File.expires_at < now,
                         FileReference.released_at.is_(None),
                         FileReference.expires_at < now,
+                        ~(
+                            (File.kind == "upload_original")
+                            & select(Job.id)
+                            .where(
+                                Job.type == "transcribe",
+                                Job.ref_id == FileReference.transcript_id,
+                                Job.status.in_(["queued", "running"]),
+                            )
+                            .exists()
+                        ),
                     )
                     .order_by(FileReference.owner_id, FileReference.id)
+                    .with_for_update()
                 )
             ).all()
         )
         count = 0
+        if dry_run:
+            return len(references)
         for owner, ref_id in references:
             count += await self.release(owner, ref_id, now=now)
         # Staging objects may be rewritten until their PUT capability expires.
@@ -634,6 +671,7 @@ class StorageService:
                 continue
             await self.stores[record.storage].delete(record.object_key)
             record.status, record.deleted_at = "deleted", now
+            record.expires_at = None
             record.updated_at = now
         await self.db.flush()
         return count
@@ -646,22 +684,52 @@ class StorageService:
                 .group_by(File.kind)
             )
         ).all()
+        now = datetime.now(UTC)
+        ready = func.coalesce(
+            func.sum(File.size_bytes).filter(File.status == "ready"), 0
+        )
+        pending = func.coalesce(
+            func.sum(File.size_bytes).filter(File.status == "pending"), 0
+        )
         by_owner = (
             await self.db.execute(
-                select(File.owner_id, func.sum(File.size_bytes))
-                .where(File.status == "ready")
-                .group_by(File.owner_id)
-                .order_by(func.sum(File.size_bytes).desc())
+                select(File.owner_id, User.username, ready, pending)
+                .join(User, User.id == File.owner_id)
+                .where(
+                    or_(
+                        File.status == "ready",
+                        (File.status == "pending") & (File.expires_at > now),
+                    )
+                )
+                .group_by(File.owner_id, User.username)
+                .order_by(func.sum(File.size_bytes).desc(), File.owner_id)
                 .limit(20)
             )
         ).all()
+        day = func.date(func.timezone("UTC", File.created_at))
+        trend = await self.db.execute(
+            select(day, File.kind, func.sum(File.size_bytes))
+            .where(File.status == "ready", day >= now.date() - timedelta(days=6))
+            .group_by(day, File.kind)
+            .order_by(day.desc(), File.kind)
+        )
         return {
+            "recent_additions": [
+                dict(day=d.isoformat(), kind=k, size_bytes=int(size))
+                for d, k, size in trend
+            ],
             "by_kind": [
-                {"kind": kind, "size_bytes": size, "objects": count}
+                {"kind": kind, "size_bytes": int(size), "objects": count}
                 for kind, size, count in by_kind
             ],
             "top_users": [
-                {"owner_id": str(owner), "size_bytes": size} for owner, size in by_owner
+                {
+                    "owner_id": str(owner),
+                    "username": name,
+                    "size_bytes": int(size),
+                    "reserved_bytes": int(reserved),
+                }
+                for owner, name, size, reserved in by_owner
             ],
             "quota_bytes": int(float(await self.policy("storage_quota_gb")) * 1024**3),
             "disk": await self.capacity(),

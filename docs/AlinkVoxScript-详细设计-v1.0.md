@@ -220,6 +220,7 @@ CREATE TABLE live_sessions (
   folder_id uuid REFERENCES folders(id) ON DELETE SET NULL,
   transcript_id uuid REFERENCES transcripts(id) ON DELETE SET NULL,
   capture_token_hash varchar(255),
+  engine_snapshot_encrypted text, -- M2-1：创建时用 Fernet 固定引擎配置；历史可空
   source_type varchar(16) CHECK (source_type IN ('browser','agent','stream')),
   started_at timestamptz,
   ended_at timestamptz,
@@ -319,6 +320,7 @@ CREATE TABLE jobs (
   type varchar(32) NOT NULL
     CHECK (type IN ('transcribe','live_finalize','summarize','export','cleanup')),
   ref_id uuid NOT NULL,
+  engine_snapshot_encrypted text, -- M1-7：Fernet 固化创建时配置，非转写/历史任务可空
   status varchar(16) NOT NULL DEFAULT 'queued'
     CHECK (status IN ('queued','running','done','failed','canceled')),
   progress integer NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
@@ -385,7 +387,7 @@ CREATE TABLE system_settings (
 
 - 引擎引用不设外键：引擎删除后历史记录保留 `engine_id` 原值，展示为「已删除引擎」。
 - 快照 JSONB 结构：`{ "segments": [{id,seq,start_ms,end_ms,text,speaker_label,confidence,revised}], "speakers": [{label,display_name,color}], "locked": bool }`（快照内理论使用 `speaker_label` 二义唯一，避免跨表 id）。
-- 软删除仅 `transcripts.deleted_at`；列表、详情默认过滤。
+- 软删除仅 `transcripts.deleted_at`；列表、详情默认过滤。DELETE /api/transcripts/{id} 仅所有者可执行，排队中或处理中返回 409，成功返回 204。删除后成员、关联任务、实时历史入口不可再读取；文件夹非空判定排除已删除稿。对象引用处理见存储设计 §8。
 - `segments.text` 全文检索用 trigram `ILIKE '%q%'`（中文分词成本高，v1 用 trigram）。
 - **files 为所有非结构化对象的唯一事实源**：原件、播放音频、会话录音、导出、附件均登记于此；`transcripts.audio_path` 仅为历史兼容字段，新逻辑以 `files(kind=playback_audio, transcript_id)` 定位播放音频。
 
@@ -440,6 +442,7 @@ CREATE TABLE system_settings (
 | ENGINE_TEST_FAILED | 422 | 引擎连通性测试失败 |
 | SESSION_STATE_INVALID | 409 | 会话状态不允许该操作（如已结束仍 start） |
 | LIVE_CONCURRENCY_LIMIT | 409 | 已有进行中的实时会话（v1 上限 1，见 §17.2） |
+| LIVE_BACKEND_UNAVAILABLE | 503 | 实时状态后端不可用或网关重启恢复尚未完成 |
 | TRANSCRIPT_PROCESSING | 409 | 转写记录处理中，禁止编辑/导出等操作（见 §17.3） |
 | CAPTURE_TOKEN_INVALID | 401 | 采集令牌错误或已被占用 |
 | SESSION_CAPTURE_BUSY | 409 | 已有活跃采集端（30s 宽限内除外） |
@@ -467,12 +470,21 @@ CREATE TABLE system_settings (
 | 方法/路径 | 请求 | 响应 |
 |---|---|---|
 | POST /login | `{username, password}` | `{access_token, refresh_token, user:{id,username,display_name,role,must_change_password}}` |
-| POST /refresh | `{refresh_token}` | 新 access + 轮换后 refresh |
-| POST /logout | `{refresh_token}` | 204，吊销 refresh |
+| POST /refresh | `{refresh_token}` | `{access_token, refresh_token, user}`，user 与 login 相同 |
+| POST /logout | `{refresh_token}` | 204，吊销当前会话（须与 Bearer 对应） |
 | POST /change-password | `{old_password, new_password}` | 204；成功后 `must_change_password=false` |
 | GET /me | — | 当前用户信息 |
 
 登录限流：同用户名+IP 5 次失败/5 分钟 → 429，审计 `auth.login_failed`。
+
+#### M1-2 会话与鉴权实现约定
+
+- access 使用 HS256，包含 sub（用户 UUID）、sid（refresh_tokens.id）、type=access、iat、exp；严格校验签名、类型、必需字段及过期时间。refresh 为随机不透明令牌，数据库仅存 SHA-256 哈希，迁移 0003 建立 refresh_tokens，字段沿用 §2 DDL。
+- 每次鉴权读取当前用户状态和 sid 对应的会话记录；禁用立即返回 ACCOUNT_DISABLED。刷新、退出或吊销会话后，对应 access 也立即失效。刷新轮换返回与登录相同的字段；旧 refresh 复用会吊销该用户全部会话，提交吊销及 auth.refresh_reuse 审计后返回 AUTH_TOKEN_REVOKED。
+- 同一用户的登录签发、刷新、退出、改密通过用户行锁串行化；并发刷新同一令牌只有一次成功，另一次按复用处理，成功方的新会话也被吊销。
+- must_change_password=true 时只允许登录、刷新、退出及修改密码；/me 与业务鉴权依赖 CurrentUser 均返回 MUST_CHANGE_PASSWORD。改密校验原密码和新密码规则，成功清除标志，保留当前会话并吊销其他会话。登录/退出/改密分别记录 auth.login、auth.logout、auth.change_password；不记录密码或令牌。
+- 限流使用实际连接的 peer IP，不信任客户端 X-Forwarded-For；开发启动显式关闭 Uvicorn proxy headers，未来反向代理上线须另行定义可信代理。用户名与 IP 的哈希为 Redis 键；首次失败起 300 秒内累计 5 次错误凭据，第 6 次起返回 RATE_LIMITED，成功登录清零。PostgreSQL 事务级 advisory lock 串行化该键的检查与计数，跨 API 进程并发也不能穿透阈值。拒绝登录同样记录 auth.login_failed。
+- HTTP 会话服务显式提交成功写入及失败审计；请求结束关闭数据库会话并回滚未提交事务。已有 local BlobStore 签名能力 URL 沿用存储设计的例外，不使用此 Bearer 依赖；后续业务端点必须接入 CurrentUser。
 
 #### M1-1 密码与初始化约定
 
@@ -512,7 +524,19 @@ CREATE TABLE system_settings (
 
 同一 file_id 创建转写时，原子绑定当前 owner 一条未绑定、未释放、未到期的上传引用；没有可用引用返回 409 FILE_REFERENCE_UNAVAILABLE。另建转写须再次 init/complete，去重后不增加原件物理用量。
 
-两段式上传：`POST /api/uploads/init`（filename/size/sha256/content_type）→ 客户端用预签名 URL 直传 MinIO → `POST /api/uploads/{id}/complete`（校验大小/哈希）→ `POST /api/transcripts {file_id}`；`upload_mode=proxy` 时由 API 流式转存。
+两段式上传：`POST /api/uploads/init`（filename/size_bytes/sha256/content_type）→ 客户端用预签名 URL 直传 MinIO → `POST /api/uploads/{id}/complete`（校验大小/哈希）→ `POST /api/transcripts {file_id}`；`upload_mode=proxy` 时由 API 流式转存。
+
+#### M1-4 上传 HTTP 实现约定
+
+- POST /api/uploads/init 接收 `{filename, size_bytes, sha256, content_type}`，返回 200 `{upload_id, url, method:"PUT", headers, expires_at}`；字段沿用存储设计 §6.2。size_bytes 为 1..2^63-1 的整数（拒绝布尔值），sha256 为 64 位小写十六进制，filename 为 1..255 字符，content_type 为 1..128 字符且不含控制字符；拒绝额外字段。filename 仅提取白名单扩展名，持久化路径由服务端 UUID 生成。
+- PUT /api/uploads/{id}/content 接收原始二进制流，返回 204；proxy 模式 init 返回此地址及 Content-Type。该端点也可供当前 owner 代理写入自己的 pending 上传；必须携带 Bearer，按实际接收字节限制声明大小，不依赖 Content-Length，超出返回 FILE_TOO_LARGE（413）。少传数据在 complete 返回 UPLOAD_INCOMPLETE（409）。
+- POST /api/uploads/{id}/complete 返回 200 `{file_id}`。三种操作都复用 CurrentUser：匿名 401、未改密 / 禁用 403；不存在或非当前用户的上传统一 UPLOAD_NOT_FOUND（404），超时 / 已结束的 pending 操作返回 UPLOAD_INCOMPLETE（409）。直传 local / S3 的签名能力 URL 沿用存储鉴权例外。
+- init 校验扩展名、max_upload_mb、storage_quota_gb 与磁盘水位；未到期 pending 按声明字节预留配额，用户行锁使并发预留不能超额。字节上限超出为 FILE_TOO_LARGE（413），配额不足为 STORAGE_QUOTA_EXCEEDED（413）。
+- complete 从对象存储下载同一份有界快照，先校验字节数 / SHA-256，再对该快照执行 ffprobe，最后从同一快照登记最终 original。格式伪装、没有音频流、探测超时均为 FILE_FORMAT_UNSUPPORTED（415）；大小 / 哈希不符为 UPLOAD_INCOMPLETE（409），均不产生 ready 原件或引用。
+- 上传探测只允许 file / pipe 协议和 mp3/wav/mov/aac/flac/ogg/matroska/avi 解复用器，拒绝外部播放列表；探测上限 60 秒，取消时终止子进程。十种白名单扩展名均以真实 ffmpeg / ffprobe 回归。
+- file_max_hours 默认 null，不额外限制时长；配置时根据 ffprobe format.duration 校验，超出返回 FILE_TOO_LARGE（413），无法确定有限非负时长返回 415。变更该设置后，尚未成功 complete 的上传按当前时长上限校验。
+- complete 沿用 upload_id 引用幂等与同 owner 去重，已成功的 complete 不重新探测、不续期；存储服务接收可选快照校验回调，HTTP 入口始终传入媒体校验。字节存储服务自身仍可用于非 HTTP 测试 / 内部受管对象操作。
+- HTTP 层显式提交注册与引用，失败由请求数据库会话回滚；存储异常沿用 STORAGE_BACKEND_UNAVAILABLE（503），可以重试。临时校验文件在成功 / 失败后均删除；没有绕过 BlobStore 写入持久原件。转写创建、任务执行与播放接口仍按 M1-5~8 实现。
 
 播放：`GET /api/transcripts/{id}/audio?kind=playback|original` → 302 预签名 GET（TTL 1h，支持 Range）。
 
@@ -549,6 +573,9 @@ PUT /api/transcripts/{id}/segments
 
 ### 4.6 摘要、导出、任务
 
+- GET /api/me/summary-preference 返回当前用户的 trigger（manual、auto 或 null）与系统 default。PUT 同路径只接受 trigger，传 null 恢复跟随系统。仅影响后续完成的转写，使用 §10.1 已有配置键。
+- 转写列表与详情的 active_session_id 仅对本人主持的 live/ending 会话返回 UUID，否则为 null。工作台据此返回主持台。实时会话失败后仅展示已确认段落；audio_saved=false 时不发起播放请求。
+
 - `POST /api/transcripts/{id}/summaries {template_id}` → 202 `{job_id}`；`GET /api/transcripts/{id}/summaries`；`GET /api/summaries/{id}`。
 - `GET /api/summary-templates`（全员可读）；管理员 CRUD 在 `/api/admin/summary-templates`。
 - `POST /api/transcripts/{id}/export {format: md|txt|docx|pdf, options:{include_timestamps:true, include_speakers:true}}` → 202 `{job_id}`；完成后 `GET /api/jobs/{id}` 返回 `{download_url}`（签名 token，1h 有效）；`GET /api/exports/{token}` 校验签名后 302 到对象存储预签名 URL（1h）。
@@ -569,6 +596,24 @@ PUT /api/transcripts/{id}/segments
 | GET /settings；PATCH /settings | KV 系统设置（按 schema 校验） |
 | GET /storage/stats | 按 kind/用户用量、配额、磁盘水位 |
 
+M4-7～9 实现约定：
+
+- 用量与审计的 from/to 为 UTC 日期，包含两端。用量默认按 day，返回 `group_by` 和 `items[{key,name,count,live_count,audio_ms,char_count}]`，按引擎 ID 分组，保留已移除引擎的历史计量。审计另支持精确 username、page_size（1～100），按时间和 id 倒序返回 `items,total,page,page_size`。详情包含操作人、目标、IP、时间与业务预先记录的 detail。
+- 存储统计返回 `by_kind`、`recent_additions`（近 7 个 UTC 日新增且仍 ready）、`top_users`（含 username、size_bytes、reserved_bytes）、`quota_bytes` 和 `disk`。对象只计一次，按已用加有效预留排序。
+- 设置 GET 返回 §13.2 中已接入的全局值，PATCH 只收非空白名单子集，返回合并结果。留存天数 0～36500，重连宽限 1～300 秒，登录失败限制形如 `5/5min`。审计 `admin.settings.update` 仅记录字段名。v1 并发上限固定，推理服务参数留待 M4-14，不开放写入。鉴权 GET `/api/live-sessions/defaults` 返回 `save_audio,capture_grace_seconds`；创建省略 save_audio 时使用全局默认，显式选择优先。
+
+
+#### M1-3 用户管理实现约定
+
+- 四个用户端点均要求有效 Bearer、已完成首登改密、当前数据库 role=admin；普通用户返回 FORBIDDEN，未改密返回 MUST_CHANGE_PASSWORD，匿名返回 AUTH_TOKEN_INVALID。用户管理不使用 JWT 中的角色声明。
+- GET /users 支持 q（用户名/显示名，不区分大小写的字面子串）、status=active|disabled、page≥1、page_size=1..100（默认 20）；使用通用分页封套，按 created_at 降序、id 升序稳定排序。q 中的 `%`、`_`、反斜杠作为普通字符处理。
+- 用户响应白名单为 id、username、display_name、role、status、must_change_password、last_login_at、created_at、updated_at；所有日期 UTC，不返回 password_hash。POST /users 返回 201、上述用户字段及 initial_password，仅本次响应返回密码；未提供或为 null 时由 secrets 生成随机临时密码（24 个 URL 安全字符），指定密码沿用 bcrypt 的 8 字符/72 UTF-8 字节规则。新账号 active 且 must_change_password=true，重复用户名返回 VERSION_CONFLICT（409），不覆盖原账号。
+- PATCH /users/{id} 返回更新后的用户字段；只允许 display_name、role、status，至少一个非 null 字段。不能禁用或降级自己（403 FORBIDDEN），可以更新自己的显示名。不允许修改 username、password_hash 或直接清除 must_change_password。创建与修改拒绝额外字段；名称规则沿用 M1-1。
+- POST /users/{id}/reset-password 返回 200 `{initial_password}`；生成新临时密码并置 must_change_password=true，保持原 role/status，允许管理员重置自己。PATCH 与 reset 的目标不存在返回 NOT_FOUND（404）。密码不会在后续列表/修改响应中再次出现，管理响应设 Cache-Control: no-store。
+- 禁用、实际角色变更、重置密码均在同一事务内吊销目标用户全部 refresh，使既有 access 立即无效；再次启用不恢复旧会话。重置自己的密码后也必须重新登录并改密。
+- 管理端点先取得事务级 advisory lock，再校验并锁定当前管理员、锁定目标用户；避免两个管理员按相反顺序操作时死锁。管理员相互禁用/降级时，先成功的一方会吊销对方会话，后续操作重新鉴权失败。
+- 创建/修改/重置分别记录 admin.user.create、admin.user.update、admin.user.reset_password，actor 为操作管理员、target 为目标用户；账号变更、会话吊销及审计原子提交，失败全部回滚。审计、日志与错误不含初始密码或哈希。
+
 ---
 
 ## 5. WebSocket 协议详细
@@ -581,6 +626,7 @@ PUT /api/transcripts/{id}/segments
 - 二进制帧：PCM S16LE / 16kHz / mono，建议 20ms（640B），服务端兼容任意帧长。
 - 文本帧：
   - `{"type":"start","source_type":"browser|agent|stream","device_name":"..."}`（首条，必须）
+    可选 `sample_rate=16000`、`channels=1`、`format=s16le`；不匹配返回 4011。首条需在 15s 内到达，控制消息最多 4096B，单二进制消息最多 65536B；Uvicorn 传输队列上限 16。
   - `{"type":"pong"}`（心跳回应）
   - `{"type":"stop"}`（请求正常结束，等价于调用 stop 接口）
 
@@ -591,8 +637,11 @@ PUT /api/transcripts/{id}/segments
 - `{"type":"seg_revise","seq":12,"seg_id":"f-12","text":"...","revised":true}`
 - `{"type":"error","code":"...","message":"..."}`
 - 心跳：服务端 15s 发 `{"type":"ping"}`，客户端 15s 内回 pong，否则断开。
+- 心跳超时关闭码 1001，允许在断线宽限内重连；4010 专用于会话不可继续采集。
 
 **关闭码**：4001 令牌无效；4009 采集端冲突；4010 会话已结束；4011 音频参数不支持（采样率≠16k 由采集端负责重采样）。
+
+M2-1～3 实现补充见 reports/m2-capture-design-clarifications.md：创建时固定加密引擎快照；轮换立即撤销旧连接，禁用/强制改密在下个消息或最长 500ms 状态检查撤销。30s 断线宽限内复用 PCM 余量、样本计数和 VAD 循环状态，客户端只补发尚未发送的音频（协议无偏移字段，不做重复音频去重）。超时 failed，确认段落保留。stop 提交后不再接收音频，现有采集状态保留 30s，只有已有采集状态可重连；迟到音频不推进计数。
 
 ### 5.2 观众端 `/ws/live/{session_id}?since_seq=<int>`（令牌走子协议）
 
@@ -607,6 +656,8 @@ PUT /api/transcripts/{id}/segments
 **C→S**：`{"type":"pong"}`；无其他控制消息（观众端只读，暂停/回溯纯客户端行为）。
 
 **幂等**：客户端以 `seg_id` 覆盖 partial、以 `seq` 去重 final/revise；重连携带 `since_seq=已收到的最大 seq`。
+
+M2-6：网关先确认 Redis 订阅，再读取 DB；对外顺序仍为状态、按页 backlog、实时事件。backlog 的段落字段同 HTTP 段落接口，服务器连续发送至 has_more=false；重复 final 按 seq 过滤，已有 seq 的 revise 仍可覆盖。最新临时稿仅缓存在 Redis 600s，确认稿提交后删除。已结束会话回放 backlog 后发 session_ended；进行中会话失败后发带 failed=true 的终止事件。每次心跳复查 JWT、登录会话及账号状态。4401 未登录/凭据失效，4400 游标或路径不合法，4403 违反只读约束，4010 会话不可加入，1013 队列过载或订阅中断需补拉。游标只覆盖新增 seq，离线期间已知段落的修正需重读对应区间。
 
 ### 5.3 事件时序示意
 
@@ -631,10 +682,11 @@ PUT /api/transcripts/{id}/segments
 | VAD_WINDOW | 512 samples | Silero 输入 |
 | VAD_SPEECH_THRESHOLD | 0.5 | 语音概率阈值 |
 | CUT_SILENCE_MS | 500ms | 连续静音达到即切分 |
-| MIN_SEGMENT_MS | 1000ms | 不足不切（避免碎句） |
+| MIN_SEGMENT_MS | 1000ms | 累计有效语音不足不做静音切分（按 U-LIVE-03，避免碎句） |
 | MAX_SEGMENT_MS | 12000ms | 强制切分上限 |
 | PARTIAL_INTERVAL_MS | 2000ms | partial 节流 |
 | PARTIAL_MAX_INFLIGHT | 1 | 同时进行的 partial 任务数 |
+| FINAL_QUEUE_MAX | 8 | 等待识别的已切分语句上限，超出转 failed，避免长时间积压时静默丢句 |
 | REVISE_WINDOW_MS | 25000ms | 回填最多合并最近 2 段 final 的音频 |
 | REVISE_SIMILARITY | 0.95 | difflib ratio 低于此值才发 revise |
 | REVISE_MAX_PER_SEG | 1 | 每段最多回填一次 |
@@ -645,16 +697,19 @@ PUT /api/transcripts/{id}/segments
 | AGREEMENT_MIN_COMMIT | 2 词 | 稳定前缀最小确认长度 |
 | AGREEMENT_BUFFER_MAX | 15000ms | 未确认缓冲上限，超过强制收尾 |
 
+Silero 使用 faster-whisper 1.2.1 自带 v6 ONNX，CPU 推理在线程执行，按会话保存 h/c 和 64 样本上下文，不联网下载或降级为能量检测。20ms PCM 流重新拼为 512 样本窗口，阈值 `>=0.5`；静音达到 500ms 的量化误差最多 32ms，12s 为精确硬上限。纯静音不产生识别段且不积累段落音频；前导静音不纳入段落。30s ring、最长 12s 当前段和一份最近切分均有界。flush 的检测补零不计入实际音频或时间戳，实际尾段识别与归档由 M2-7 接通。
+
 ### 6.2 主循环伪代码（策略 A：固定窗口 + 回填）
 
 ```python
 # 每收到一帧 PCM：
 buffer.append(frame)
 segment_buf.append(frame)
-speech = silero.predict(frame)          # 概率 > 阈值
+speech = silero.predict(frame) >= 0.5   # 实现先拼为 512 样本窗口
+speech_ms += FRAME_MS if speech else 0
 silence_ms = 0 if speech else silence_ms + FRAME_MS
 
-if segment_ms(segment_buf) >= MIN_SEGMENT_MS and silence_ms >= CUT_SILENCE_MS:
+if speech_ms >= MIN_SEGMENT_MS and silence_ms >= CUT_SILENCE_MS:
     await cut_final(forced=False)
 elif segment_ms(segment_buf) >= MAX_SEGMENT_MS:
     await cut_final(forced=True)
@@ -682,6 +737,10 @@ async def revise(seq):
         update_seg(seq, text=new_text, revised=True)
         publish({"type":"seg_revise","seq":seq,"seg_id":f"f-{seq}","text":new_text,"revised":True})
 ```
+
+M2-4～5 实现说明：每个会话复用一个识别器，解码与 WS 接收分离。以当前段的样本区间生成累计临时稿，按单调时钟节流；切分后迟到的临时识别结果丢弃。确认稿按序解码，用最近两条已提交的文本作为上下文，空结果不占 seq。先提交再通知 Redis 和采集端。
+
+非强制切分后串行执行一次回填，读取 ring 中最近两段的完整区间，超过 25s 或已淘汰则跳过。合并结果按 ASR 相对时间戳映射回各自的原段，跨两句且无法可靠拆分时保留原稿；不把合并全文写入最后一段。仅在相似度严格低于 0.95 且数据库原文未变、revised=false 时更新，保持 seq 和时间戳不变，同一段最多成功修正一次。
 
 ### 6.3 流式策略 B：LocalAgreement（可插拔）
 
@@ -712,7 +771,7 @@ last_hyp_words = []
 要点：
 - 已确认音频从缓冲裁剪（有词时间戳用词边界，无则按字符比例估算），降低重复解码成本。
 - 句尾仍执行与策略 A 相同的边界 `revise`（合并上一句重识别一次）。
-- 策略选择：`system_settings.streaming_strategy` 或会话参数；M2 对比实验后确定默认。
+- 策略选择：迁移 0008 仅在缺失时写入 `system_settings.streaming_strategy` 默认 JSON 字符串 `fixed_window`。首次采集握手读取系统配置，断线重连不重选，`local_agreement` 为可选原型。实测见 reports/strategy-comparison.md。
 
 ### 6.4 会话状态机
 
@@ -723,7 +782,7 @@ idle ──start 重复──▶ 409 SESSION_STATE_INVALID
 ```
 
 - `start` 时事务内：创建 transcript（processing）→ 生成令牌哈希 → status=live → 建 Redis state。
-- `ending` 期间：拒绝新的 `start`，允许旧采集端在 30s 宽限内补发残余帧；finalize 任务执行（flush 尾段 → 音频 WAV 化 → 统计 duration/char_count → status=ended → 可选自动摘要）。
+- `ending` 期间：拒绝新的 `start`，依 §17.4 在 stop 时冻结接收；采集端应在发送 stop 前排空尾帧。等待已接收的识别任务（上限 30s）→ flush 尾段 → 可选录音转码归档 → 统计 duration/char_count → status=ended。30s 断线续传仅适用于 stop 前。
 - 明文采集令牌仅返回一次；轮换后旧哈希失效。
 
 ### 6.5 Redis 键
@@ -754,6 +813,10 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 
 ### 7.2 本地采集 Agent（M4）
 
+M4-10/11：分离能力独立于 ASR，启用并保留录音时检查模型配置，缺配置返回 503。收尾复用私有 WAV，分离推理失败写 live.diarization_failed，文字与录音继续归档。API 与 worker 均需用 WITH_PYANNOTE=1 构建并挂载模型。
+
+Agent 使用 FFmpeg 输入（ALSA / DirectShow），100ms 一包，子协议 pcm.v1 和 capture.{token}。重连仅补发最近 2 秒未发送数据；--grace 默认 30 秒，可与管理员配置同步。使用见 agent/README.md。
+
 - 独立目录 `agent/`：Python 3.11 + `sounddevice`（WASAPI/ALSA）或 ffmpeg 子进程式采集。
 - 配置：服务器地址、会话 ID、采集令牌（命令行或配置文件）；`agent --list-devices`、`agent --session <id> --device <n>`。
 - 与浏览器共用 WS 协议；`source_type=agent`；本地缓冲 2s，断线重连补发（超 30s 丢弃并告警）。
@@ -763,6 +826,14 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 
 - 后台配置流地址（RTSP/SRT）与采样参数；`ffmpeg -i <url> -f s16le -ar 16000 -ac 1 -` 输出管道 → 注入 ingest。
 - 断流自动重连（退避 5s），状态上报会话面板。
+- 管理员 GET/PUT/DELETE `/api/admin/settings/audio-source`；PUT 传 `url`、可空 `channel`（1–8，不指定则混为单声道），加密保存；GET 仅返回 configured、protocol、channel。RTSP 走 TCP，SRT 输入为 MPEG-TS；读取 15 秒超时按断流处理。仅配置受信设备，部署侧限制服务出网及进程参数访问权限，URL 可能含设备凭据。
+- 管理员主持人 POST `/api/live-sessions/{sid}/start-stream`，返回 LiveInfo，source_type=stream，不签发采集令牌且禁止轮换；GET 会话详情向主持人返回 stream_status（connecting/receiving/reconnecting）和 received_ms（服务端累计样本时钟）。使用已有 stop 收尾。配置变更对后续启动生效。
+
+### 7.4 实时引擎与投屏（M5）
+
+- 登录后 GET `/api/live-sessions/engines` 返回启用 ASR 的 id、name、provider、is_default、cantonese。创建会话可指定 engine_id 和 hotwords（最多 16 个，每个 1–32 字符），仅随会话加密快照保存。Whisper 支持 large-v3、large-v3-turbo 选择 language=yue；本地与独立推理均按请求传 hotwords，独立推理使用 X-ASR-Options.hotwords，不改变模型缓存键。
+- 后台新增 ASR provider=funasr，config.base_url 为无凭据 ws/wss 地址，可配置 hotwords 词权重表；限定实时会话，不能设为文件默认。服务端部署模型决定语言能力。使用 [FunASR WebSocket 协议](https://github.com/modelscope/FunASR/blob/main/runtime/docs/websocket_protocol.md) 的 offline 请求逐窗解码 16k PCM，热词按 JSON 字符串发送，会话词默认权重 20，已有配置优先。预览与确认由 M2 调度，不是原生 2pass 流式解码。只连接可信内网服务。
+- 观众页可切换大屏布局，投屏字号独立，沿用原鉴权和字幕事件；浏览器不支持全屏时使用视口布局。
 
 ---
 
@@ -776,9 +847,38 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 6. 入库：segments 批量写（每 100 段一批），更新 duration/char_count，status=done；写 usage_records。
 7. 自动摘要（settings `summary_trigger=auto`）：入队 summarize，模板取默认（内置「会议纪要」）；失败不影响转写状态，摘要单独置 failed。
 
-重试策略：任务执行异常重试 1 次（Celery `autoretry_for` + backoff 60s）；仍失败置 failed 并记录 error。
+重试策略：归一化解码失败直接 failed（与总体设计 §8.4 一致）；可恢复的任务执行异常重试 1 次（Celery `autoretry_for` + backoff 60s）；仍失败置 failed 并记录 error。
+
+### 8.1 M1-5 归一化与任务框架实施约定
+
+- 迁移 0004 建立 §2 的 jobs 表，状态为 queued / running / done / failed / canceled，progress 为 0..100；数据库是任务查询的事实源，不把 Celery result backend 作为业务状态。创建任务的业务方须先提交资源与 job，再发布消息；消息只传 job_id，task_id 使用 job_id。
+- Celery 5.6.3 + Kombu 5.6.2，沿用 redis-py 5.3.1 和 Redis 7.2。声明 default / gpu / live 队列，文件任务路由 gpu，实时收尾路由 live，Redis key 前缀 celery:queue:；开发 worker 按 live,gpu,default 消费，单进程并发 1、prefetch=1。只接受 JSON，关闭 Celery 结果存储，开启 late ack / worker-lost redelivery，UTC 运行。
+- `register_job_task` 提供处理器注册接口，调用 `run_job` 管理状态；默认自动重试一次、退避 60 秒且不随机抖动。任务处理器在 M1-7 等对应业务任务注册，M1-5 不增加虚假的完整转写处理器。测试用真实 Redis worker 注册隔离的验收处理器；生产默认退避参数另外核对，测试仅将等待缩短为 1 秒。
+- 执行器用 PostgreSQL 会话级 advisory lock 防止同一 job 同时执行；锁连接生命周期独立于状态更新事务，避免运行期间长时间持有 jobs 行锁。worker 崩溃时连接关闭释放锁，running 可由重新投递的任务接管；done / failed / canceled 和被另一个执行器持锁的任务不会再次运行。
+- 执行器将任务置 running，转写置 processing，记录首次 started_at 与每次执行的 worker 标识；进度只在当前执行中单调增加至 99。成功后 job done / progress=100、转写 done；重试期间 job / 转写 queued，最终异常 job / 转写 failed。error 只保存公开错误码，未知异常为 INTERNAL_ERROR，不保存原始异常、正文或凭据。
+- GET /api/jobs/{id} 返回 `{id,type,ref_id,status,progress,error,priority,started_at,finished_at,created_at,updated_at}`，不返回内部 worker 标识。M1-5 只开放 transcribe 的当前 owner 且未删除转写的任务；其他类型按后续资源权限映射接入前统一 404。匿名 401、未改密 / 禁用 403、他人 / 不存在 / 已删除资源对应任务 404。
+- POST /api/jobs/{id}/cancel 返回 200 与相同任务字段；仅 queued / running 可取消，终态返回 VERSION_CONFLICT（409）。job 置 canceled / finished_at；取消转写时稿件置 failed，取消导出不改变稿件。执行器每秒检查状态并协作取消处理器，阻止后续进度或成功结果覆盖取消状态。
+- `normalized_original` 只读取当前 owner、有效且未释放的转写上传引用与 ready 原件，复用 BlobStore 下载临时副本并核对字节 / 哈希，再归一化为 mono / 16kHz / pcm_s16le。无有效引用 / 对象为 FILE_EXPIRED，损坏或解码失败为 MEDIA_DECODE_FAILED（任务 error，非新 HTTP 错误码）。暂时存储不可达保留 STORAGE_BACKEND_UNAVAILABLE，按一次重试处理。
+- 原件下载副本在成功 / 失败后删除；识别 WAV 不注册、不写回对象存储，处理器成功后即删，失败 / 取消按既有 .failed 标记保留 24h。进入归一化上下文之后的 ASR 异常保留其原错误，不误报为解码失败。M1-7 必须继续遵循 §17.7，在重试识别写入前清理原有 segments / speakers。
+- Compose 新增使用同一存储卷 / Redis / 数据库的 worker 与定向 ping 健康检查；不在本任务启动 beat 或留存调度，M4-9 接入。
+
 
 ---
+
+### 8.2 M1-6 ASR 适配层实施约定
+
+- `services/asr/base.py` 定义 ASREngine、Capability、AudioRef、ASRSegment 与 TranscriptResult。输入为 `AudioRef(path)`，只接收内部归一化后的 mono / 16kHz / PCM s16le WAV 临时路径，不能传入 URL 或对象键；业务调用前须经过 `normalized_original` 的注册表 / 引用校验。
+- `transcribe(audio, *, language, diarize=false, context_prompt=null)` 异步返回 `{language,duration_ms,segments:[{start_ms,end_ms,text,speaker_label,confidence}]}`；text 属性按段落顺序拼接。时间戳为相对输入的整数毫秒，0≤start<end≤duration，段落起点有序；结果和配置不可变。空识别结果允许 segments 为空，不虚构段落。
+- M1-6 两种引擎仅声明 timestamps / languages，不声明 streaming、diarization、hotwords 或 word_timestamps。原生 stream_session 调用返回 ENGINE_UNAVAILABLE；M2 用 transcribe 分块模拟流式。diarize=true 返回 VALIDATION_ERROR；真正分离由 M4-1 的独立管线实现。
+- language 必须显式指定，不接受空值 / auto / 两端空白；faster-whisper 根据模型 supported_languages 再检查，未知语言返回 VALIDATION_ERROR。不自动检测短句语言，不将模型不支持的选项静默忽略。
+- `mock_asr` 为显式注册的测试引擎；按 PCM 内容识别，绝不按文件名返回文本。每 1000ms 一块，全零块无段落；非零块默认返回「今天讨论转写系统。」，块首 S16LE 样本为 2000 时返回「This is a test.」。delay_seconds（0..60，默认 0）模拟异步延迟；force_revise（默认 false）且带 context_prompt 时返回固定修正文本。测试 PCM 生成器放在 tests/utils/pcm.py。
+- `faster_whisper` 使用 1.2.1，首次调用才在线程中加载模型；复用当前适配器实例的模型。config 为 `{model:"large-v3",compute_type:null,cpu_threads:4}`，拒绝额外字段，model 只能为不含路径分隔符的本地目录名。模型目录为 `WHISPER_MODEL_DIR/model`；ASR_DEVICE 默认 cpu（int8），cuda 默认 float16，可显式指定 int8 / float16 / float32 / int8_float16。
+- 模型包须包含 model.bin、config.json、tokenizer.json 与 vocabulary.txt 或 vocabulary.json；缺文件立即 ENGINE_UNAVAILABLE。加载使用 local_files_only=true，不触发上游缺 tokenizer 时的联网回退；不自动下载权重、不静默换模型或切换 mock。显式离线准备说明见 backend/README.md。
+- 推理显式传 language、initial_prompt、beam_size=5、vad_filter=true、chunk_length=30、word_timestamps=false；遍历上游惰性 segments 也在线程中完成。起止秒转整数毫秒，边界裁剪到输入时长，忽略空文本 / 零长段；confidence=exp(avg_logprob) 并封顶 1，仅为模型分数参考，不是校准概率。非法非有限输出或加载 / 推理异常统一 ENGINE_UNAVAILABLE，不返回原始异常与路径。
+- 进程内推理锁覆盖模型加载和解码，避免多个调用同时推理。取消设置停止标记，等待当前原生调用退出、在下一个段落边界停止，再释放输入文件与锁；不会在后台线程仍读 WAV 时提前删除文件。单次原生调用无法硬中断，M2 跨网关 / worker 的资源仲裁与 M4 独立推理服务仍按 §17 / §10.3 实现。
+- `registry.build_engine(provider,config,settings)` 从显式配置快照构造适配器；未知 provider 返回 ENGINE_UNAVAILABLE、非法配置返回 VALIDATION_ERROR。M1-6 不增加引擎配置表 / CRUD / 默认引擎兜底；DB 加密配置、缓存失效和热切换随 M4-6 接入。
+- Compose 将独立 whisper_models 卷只读挂载至 /models；API / worker 启动不会加载模型或占用显存。模型、原始音频和测试产物只存本地忽略目录 / 卷，不进 Git / Docker build context。真实模型手动冒烟脚本为 tests/manual/asr_smoke.py，CI 只跑确定性 mock 与适配器契约。
+- M1-6 的 mock 链路覆盖受管原件→归一化→ASR→job 完成和临时 WAV 清理；业务上传后创建 transcript、生产转写处理器、段落 / 用量入库及进度计算随 M1-7 接入，不用测试处理器冒充完整产品出稿。
 
 ## 9. 版本、编辑与锁定详设
 
@@ -810,6 +910,10 @@ v1 实时阶段不做在线聚类：若 `diarize=true` 且 `save_audio=true`，f
 - 导出产物入对象存储 `exports/{job_id}/` 并登记 `files(kind=export, expires_at=7 天)`；下载经签名 token 302 到预签名 URL。
 
 ### 10.3 ASR 推理服务（M4）
+
+实现：ASR_SERVICE_URL 为空时使用本地适配器；生产默认 http://asr_service:8100。地址和令牌由部署环境限定。除健康检查，内部请求均需 Authorization: Bearer，模型目录只读。GET /v1/models 返回 models 和 loaded；POST /v1/load 接受 FasterWhisperConfig。POST /v1/transcribe 的 body 是归一化 WAV，X-ASR-Options 是 ASCII 转义的 JSON，包含 config、language、可选 prompt 和 strategy，响应含 text、language、duration_ms、segments。WS 首条同 options，随后发 s16le 16kHz 单声道二进制，单窗口最长 30 秒，结束发 {"type":"stop"}，响应 type 为 partial 或 final。实时网关继续按既有策略分段后经 HTTP 解码。MODEL_IDLE_UNLOAD_MINUTES 默认 15。
+
+M4-15：模板 output_mode 支持 md 和 structured。0013 新增 summaries.output_mode，入队时与 template_snapshot 同时冻结，旧记录默认 md。摘要详情、历史和稿件最新摘要返回 output_mode 和 structured（Markdown 时为 null）。结构化 JSON 五个字段均必填；todos 项含非空 task、可空 assignee 和 due，其他列表为非空字符串数组。非法输出重试一次，仍非法失败，不写入非法内容。
 
 - 独立容器 `asr_service`（FastAPI + 模型运行时），独占 GPU；backend 通过内部令牌调用。
 - 接口：
@@ -950,7 +1054,7 @@ voxnote/（或 STORAGE_DIR/）
 
 ## 15. 审计事件清单
 
-`auth.login`、`auth.login_failed`、`auth.refresh_reuse`、`transcript.create`、`transcript.update`、`transcript.delete`、`transcript.share`（member add/remove/change）、`transcript.lock`、`transcript.unlock`、`transcript.restore`、`transcript.export`、`summary.generate`、`live.start`、`live.stop`、`live.viewer_join`（节流记录）、`admin.user.create`、`admin.user.update`、`admin.user.reset_password`、`admin.engine.create/update/delete/test`、`admin.settings.update`、`storage.cleanup`、`retention.cleanup`。
+`auth.login`、`auth.login_failed`、`auth.refresh_reuse`、`auth.logout`、`auth.change_password`、`transcript.create`、`transcript.update`、`transcript.delete`、`transcript.share`（member add/remove/change）、`transcript.lock`、`transcript.unlock`、`transcript.restore`、`transcript.export`、`summary.generate`、`live.start`、`live.stop`、`live.viewer_join`（节流记录）、`admin.user.create`、`admin.user.update`、`admin.user.reset_password`、`admin.engine.create/update/delete/test`、`admin.settings.update`、`storage.cleanup`、`retention.cleanup`。
 
 ---
 
@@ -975,6 +1079,7 @@ voxnote/（或 STORAGE_DIR/）
 ### 17.1 实时管线的部署位置
 
 - v1（M2–M3）：实时识别管线运行在 **WS 网关进程内**（单机部署，asyncio），GPU 推理经 ASR 适配层异步调用；同一进程内每个会话串行处理。
+- 网关必须仅运行一个进程（不要配置 `--workers >1`）。启动时先完成旧 live/ending 恢复，未完成前 start 返回 `LIVE_BACKEND_UNAVAILABLE`；首次部署允许在 API 启动后执行 Alembic，恢复后台等待迁移就绪。
 - 文件转写在 Celery worker；两者通过 Redis 事件与 DB 解耦。
 - M4 ASR 服务化后，网关改为调用 `asr_service`（§10.3），管线逻辑不变。
 - 网关进程重启：进行中的会话置 `failed`（已入库段落保留），观众收到 `session_ended`（含 failed 标记）；host 可重新开会话。
@@ -1035,3 +1140,75 @@ voxnote/（或 STORAGE_DIR/）
 - 上传两段式（init → 预签名直传 → complete）；complete 校验大小与 sha256，失败 `UPLOAD_INCOMPLETE`。
 - 删除经 files + file_references：每条引用只释放一次，最后一条释放才删对象；清理以 files 到期索引定位，再释放到期引用，不扫桶。
 - 版本快照上限：每 transcript 保留最近 50 版，锁定版本不参与清理（防止 JSONB 膨胀）。
+
+### M1-7 文件流水线实施补充
+
+- 迁移 0005 建立设计中的 engine_configs、speakers、segments、usage_records；jobs 增加 nullable text `engine_snapshot_encrypted`，创建时用 FERNET_KEY 固化 `{engine_id, provider, config}`，参见 reports/m1-7-design-change-proposal.md。
+- `python -m app.services.engines --provider faster_whisper --model large-v3` 幂等初始化默认引擎，不覆盖已有默认；显式 `--provider mock_asr` 仅供开发演示。没有默认启用引擎、加密密钥错误或配置损坏时返回 ENGINE_UNAVAILABLE，不隐式切换 mock。开发 Compose 密钥只用于本机，正式环境须独立生成并备份。
+- POST /api/transcripts 检查文件夹归属和引擎能力、原子消费上传引用；默认语言 zh、diarize=false，标题缺省为未命名转写。提交后发布生产任务 app.workers.transcribe.file（gpu 队列，在 CPU 开发模式仍消费），队列消息仅 job UUID。队列临时故障不丢已提交任务，API 每 10 秒补发最多 20 个尚未启动的任务；已启动任务保留既有退避语义。
+- Worker 先清理旧 segments / speakers，原件经 FileReference 与 BlobStore 下载、归一化，ASR 段落回调计算 10～85% 进度，播放转码后 90%；最终事务锁定 owner 和 job，登记受管播放音频、批量保存段落、更新 duration_ms/char_count/audio_expires_at、写入 usage_records 与 job done/100%。结束和计费原子提交，崩溃重投不重复计费；取消状态不会被成功或失败覆盖。
+
+### M1-8 查询与播放实施补充
+
+- 迁移 0006 建立已设计的 transcript_members。读取权限统一按 owner → edit/view 成员 → NOT_FOUND 判定；管理员无隐式读取他人正文或音频的权限；软删始终不可见，成员撤销即时影响下一次鉴权请求。成员管理接口仍归 M4-4。
+- GET /api/transcripts 与 /{id}/segments 使用 `{items,total,page,page_size}`，page≥1、page_size=1..100，列表默认 20，段落默认 100；列表按 sort 对应列倒序、id 升序稳定分页，段落按 seq 升序。folder_id 只接受当前用户文件夹，recursive 默认 true，递归限制同 owner；q 对标题及段落做不区分大小写的字面子串匹配，不把 %/_ 当通配符；tag 传当前用户的标签 UUID。
+- 详情包含设计元信息、speakers、my_permission、latest_summary（M3 摘要前为 null），额外包含 latest_job `{id,status,progress,error}`（无配置/worker 信息），供成员查看出稿进度与刷新恢复；任务取消仍仅 owner 可调用现有 jobs 接口。
+- GET /{id}/audio 默认 302，kind=playback|original 默认 playback。鉴权后通过 FileReference 查找独立有效产物，过期/未生成 410，签名 1h，响应 no-store/no-referrer。浏览器原生音频不能为媒体请求设置 Bearer，fetch 也不能读取手动重定向的 Location，因此增加可选 `redirect=false` 返回 200 `{url,expires_at}`；该分支使用完全相同的鉴权与签名，不将 JWT 放进 URL。原生播放器随后直接向对象存储发 Range 请求；local / S3 均返回 206。签名 URL 在 TTL 内是能力链接，成员撤销后已有链接按既定 TTL 到期，新链接立即拒绝。
+
+### M1-9 前端实施补充
+
+- Vue 工作台接真实登录/首登改密、退出、列表搜索分页、上传对话框及详情路由 `/transcripts/:id`。先改密再 GET /auth/me 更新当前用户；清理输入的密码。状态集中在 Pinia，退出/路由切换使未完成旧请求失效，防止其他账号的内容回填。
+- 浏览器以 4MiB 块计算 SHA-256（hash-wasm/MIT），不整份读入大文件。init 后按返回能力地址直传或鉴权 proxy PUT，进度依次展示校验文件/上传/验证音频/创建任务；完成校验前不创建转写。直传客户端不带登录 Authorization，proxy 复用 Bearer；离开页面中止上传。
+- 详情处理中每 2 秒读取元信息与 latest_job，终态停止轮询；owner 可取消。出稿后分页显示纯文本段落、签名原生音频及时间轴，高亮时间基于毫秒；点击段落设置 currentTime 并播放，播放/拖动更新高亮，可关闭跟随滚动。分页提供加载更多；语音为空与音频不可用分别展示。此阶段不提供 M3 编辑/导出或 M4 成员管理入口。
+- 媒体签名存于组件内存，默认 1h；点段时临近过期重新获取，加载失败可手动重取。不将访问令牌放入媒体 URL 或传给 S3。既有 localStorage 会话恢复和单次并发刷新保留。浏览器联调证据见 reports/m1-9.md。
+
+### M1-10 审计基础实施补充
+
+- `services.audit.record` 只加入调用方事务，不自行提交；写 actor/action/target_type/target_id/ip/user_agent，默认空 detail，不从请求正文构造审计详情。用户代理去控制字符并截断为 1024 字符；IP 来自已验证的连接信息，非法值记 null，不相信请求自行传入的 X-Forwarded-For。
+- 既有登录/失败/改密/登出/refresh 重用及用户管理审计复用统一写入；新增 transcript.create 与转写、job、文件引用同事务。创建回滚或输入错误不产生成功创建日志；队列临时故障后创建成功的审计仍保留。
+- 登录失败行为保留既定独立提交，用于记录认证失败而不存输入账号/密码/令牌。审计查询与管理界面仍归 M4-7；M1-10 通过数据库断言验证。
+
+### M2-7～10 实施补充
+
+- 主持端 `/live/new` 创建后进入 `/live/:id`。登录态 `GET /api/folders` 返回本人文件夹树（id/name/children，按 sort_order/name/id 排序）。AudioWorklet 混合声道、重采样到 16kHz，按 320 点送 PCM，结束前送不足一帧的剩余样本。浏览器同时提供 `pcm.v1` 和 `capture.<token>` 两项子协议；选择前者，不回显凭据。
+- 由于 VAD、ring 和临时录音在单进程网关，HTTP 或 WS 的 stop 提交后由网关运行 live_finalize，不将内存状态传给 Celery。按作业状态认领，尾段入库后将私有 WAV 转成 AAC/m4a 并登记引用；无录音时跳过。成功事务同步稿件目录与统计、计量记录、作业和会话终态，提交后通知。中断恢复沿用 §17.1，保留已确认文本。
+- 离线 faster-whisper 的实时短窗使用 beam_size=1、temperature=0、no_repeat_ngram_size=4、max_new_tokens=min(192,24+duration_ms//60)，上下文截取末 96 字符，英语模式把中文分隔句号替换为空格，避免提示重复导致积压；文件模式不变。
+- 观众页 `/live/:id/view` 登录或首登改密后回到原链接。WS 通过鉴权并校验会话后记录 `live.viewer_join`，按用户和会话节流 60s，不授予稿件成员权限。断线退避期间按 3s 轮询，恢复前台时从上次 seq 前两段补拉并合并修订；保留最新 500 段，历史按页回溯。常亮依次尝试 Wake Lock、静音视频、手动设置提示。
+
+### M2-11～12 实施补充
+
+- T1 使用 WS 接收 PCM 时的单调时钟，按有效样本位置映射至 20ms 帧，最多缓存 7500 帧的时间索引。T2 为 Redis publish 事务完成时间。结束时 live_latency 输出 seg_partial/seg_final 的 first、last 两种分布（nearest-rank，毫秒），未匹配项计入 missed，空分布只报 count。时钟不进入 WS 消息。
+- 固定窗口保留原有 2s 预览、12s 强制切分。LocalAgreement 每隔至少 1s 解码未确认后缀，连续两次公共前缀达到 2 个词才确认，汉字逐字、英文按词；用前缀字符比例估计样本边界。每句最多 15s，跨 Silero 块时按样本拆分。静音、强制切分或停止时收尾，末次空识别保留最近候选，非强制切分沿用相邻段回填。
+- LocalAgreement 用同一 seq、seg_id=f-{seq} 推送累计 seg_partial 与 seg_final，首次确认插入段落，其后在同一行扩展 end_ms 和 text；事务提交后通知。观众侧只接收同序号更晚的确认，预览仅显示未确认后缀。HTTP 补拉后 WS 游标重叠最后一段，客户端忽略过时结果；seg_revise 仍单独处理。
+
+### M3-1～3 实施补充
+
+- 迁移 0009 建立 transcript_versions。已完成稿件详情增加 locked。稿件行锁串行化写入和授权变更，锁内复核成员。PUT segments 接受 §4.3 的变更集，省略字段不变，speaker_label 为 null 取消指定，新增标签只在本稿内创建。重复或外稿段落、空白文本、非法时间及起点逆序返回 422，整批回滚。版本冲突 409 附 detail.current_version。
+- GET versions 返回倒序元数据数组，GET versions/{no} 附 snapshot。保存、手动快照和恢复先存旧稿再递增；锁定只冻结当前版本，解锁保留该历史快照并递增，历史锁定版本不参与最近 50 个普通快照清理。恢复按 label 重建映射和段落，工作副本可编辑。各写操作返回 version_no。编辑端按字段合并，冲突时保留本地草稿、展示服务器版本，用户确认后再次提交。
+- §4.2 成员管理按开发计划 M3-3 交付。仅所有者可 GET members（数组）、GET members/lookup?username=（精确匹配活动用户名，仅返回 user_id）、POST members（201）、PATCH members/{user_id}（200）、DELETE members/{user_id}（204）。拒绝自邀和重复邀请。读者不可保存，编辑成员不能管理成员，未获分享的用户包括管理员返回 404。审计动作 transcript.share 的 detail 记录 action、user_id、permission，不包含正文。
+
+### M3-4～6 实施补充
+
+- GET /api/folders 保留嵌套树格式；POST 接受 name、可选 parent_id/sort_order；PATCH /api/folders/{id} 更新这些字段，parent_id=null 移至顶层。禁止跨用户引用和成环；有子目录、稿件或未结束的实时会话引用时 DELETE 返回 409 FOLDER_NOT_EMPTY。PATCH /api/transcripts/{id} 支持改标题、移动到稿件所有者的目录或传 null 移出，拒绝只读成员和处理中稿件。
+- 迁移 0010 新增 tags、transcript_tags。GET /api/tags 及详情、列表行的 tags 均只返回当前用户的 {id,name,color}。POST /api/tags、PATCH/DELETE /api/tags/{id}，名称 1～32 字符，颜色为 #RRGGBB，同用户重名 409 TAG_DUPLICATE。PUT /api/transcripts/{id}/tags 使用 tag_ids 替换自己的标签，空数组清除；共享成员的个人标注互相隔离，不修改正文和版本。
+- 搜索 q 使用标题和段落原列 ILIKE 配合既有 gin_trgm_ops，转义斜线、百分号、下划线；可同时传 folder_id、recursive、tag 和 sort。工作台默认递归，支持创建时间、更新时间或时长倒序。
+
+### M3-7～8 实施补充
+
+- 迁移 0011 为 jobs 增加 requested_by（users 外键）、export_config（JSONB 格式与选项）、output_id（files 外键），ref_id 指向稿件。已完成稿件的所有者、编辑和只读成员均可发起；任务查询与取消限仍有读权限的发起人。审计详情仅记录格式和任务 ID。
+- default 队列执行导出。worker 在读取时对稿件加共享锁，取同一版本的标题、说话人、段落，释放锁后渲染。写入前检查任务归属、取消状态、账号与权限。
+- 下载 JWT 的 aud 为 export，sub 为任务 ID，以完成时间为基准每小时换签。持链接者可兑换，兑换时复核发起人状态、稿件权限和文件引用。过期或伪造返回 401，文件过期返回 410。302 响应禁止缓存，存储链接有效期不超过 JWT 和文件剩余有效期；撤权会阻止后续兑换，已签出的存储链接在自身到期前仍有效。
+- 详情页按版本预览历史段落和说话人，编辑者可保存快照、锁定、解锁及确认恢复。恢复保留原稿并递增版本；切换版本清除旧导出链接。会议摘要仅展示空态。
+
+### M4-1～3 实施补充
+
+- POST /api/transcripts 的 diarize 默认关闭。开启时若缺少本地模型配置，创建返回 503 ENGINE_UNAVAILABLE，detail.feature=diarization，未消耗上传引用。worker 完成 ASR 后复用同一归一化 WAV 进行离线分离。按首次出现分配 speaker_1 等标签，同人区间先合并；在段落内覆盖时长唯一最长且严格超过一半才标注。归属不明保留 null。只为被引用的说话人建行，与段落一起提交。实时会后分离另见 M4-10。
+- PATCH /api/transcripts/{id}/speakers/{sid} 支持 display_name（1～64 字符，null 恢复默认名）和 color（#RRGGBB），至少一项。成功返回 {version_no}。持稿件锁校验 owner/edit，保存原版本快照，更新显示属性和版本号，label 稳定不变。锁定返回 423，跨稿件 ID 返回 404；审计不记录显示名。
+- app.services.llm.build_engine 显式支持 openai_compat（base_url 含所需版本前缀）、ollama（服务根地址）和 mock_llm。generate 返回 content、model、prompt_tokens、completion_tokens，缺失用量为 null。structured 仅选择 JSON 请求模式；模板、持久化及结构校验分别由 M4-4、5、15 完成。
+
+### M4-4～6 实施补充
+
+- 0012 新增 summary_templates、summaries 和按稿件与创建时间查询的索引。内置会议纪要、待办提取、关键词，允许编辑，禁止删除。自动任务按内置会议纪要的固定 ID 取模板。管理员 GET/POST /api/admin/summary-templates、PATCH/DELETE /api/admin/summary-templates/{id}，接受 name、prompt、output_mode（目前 md，结构化输出随 M4-15）。普通用户 GET /api/summary-templates。只允许 title、language、transcript 三个 Jinja2 变量。
+- POST /api/transcripts/{id}/summaries 接受 template_id，省略时使用会议纪要。已完成稿件的拥有者和成员可发起及查阅。取历史和单条结果见 §4.6，稿件详情 latest_summary 返回最新一条。前端使用 marked 解析和 DOMPurify 标签白名单清洗，复制原始 Markdown。
+- 手动创建和文件/实时完成时的自动触发共用 enqueue。策略按用户、全局、manual 顺序解析。任务 ref_id 指向摘要，requested_by 为发起人，模板原文与加密引擎快照在入队时保存。执行时读取同一版本的段落，按说话人拼接，截断到 64000 字符并记录截断事件。用量按摘要写入 model、tokens_in、tokens_out。失败不更改转写，队列未发出可由调度器补发。
+- 管理员 GET/POST /api/admin/engines、PATCH/DELETE /api/admin/engines/{id}，同类引擎通过 is_default=true 原子切换。默认引擎不能停用或删除。配置 Fernet 加密；只返回 config_preview，密钥掩码不可回填，改地址时须重填原有密钥。POST /api/admin/engines/{id}/test 返回 ok、latency_ms 和可选通用错误码。后台路由 /admin。

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { guardRoute } from './guard'
+import { guardRoute, localTarget } from './guard'
 import type { AuthSession } from '../stores/auth'
 
 const session: AuthSession = {
@@ -27,4 +27,22 @@ it('未登录跳登录、已登录进工作台，首登必须改密', () => {
       { ...session, user: { ...session.user, must_change_password: true } },
     ),
   ).toBe('/change-password')
+})
+it('首登改密后返回观众页，只接受站内地址', () => {
+  const path = '/live/meeting/view'
+  expect(
+    guardRoute(
+      { path, fullPath: path },
+      { ...session, user: { ...session.user, must_change_password: true } },
+    ),
+  ).toEqual({ path: '/change-password', query: { redirect: path } })
+  expect(localTarget(path)).toBe(path)
+  for (const value of [
+    undefined,
+    ['/'],
+    'https://example.org',
+    '//example.org',
+    '/\\example.org',
+  ])
+    expect(localTarget(value)).toBe('/')
 })

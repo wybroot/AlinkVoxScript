@@ -109,7 +109,8 @@ class BlobStore(Protocol):
 | 方法/路径 | 说明 |
 |---|---|
 | POST `/api/uploads/init` | `{filename, size_bytes, sha256, content_type}` → `{upload_id, url, method:"PUT", headers, expires_at}`；校验格式/大小/配额 |
-| POST `/api/uploads/{id}/complete` | 校验对象存在、大小与 sha256 → `{file_id}`（`pending→ready`） |
+| PUT `/api/uploads/{id}/content` | Bearer + 原始二进制流，代理转存 pending 对象；成功 204，实际字节超过声明大小 413 |
+| POST `/api/uploads/{id}/complete` | 校验对象存在、大小、sha256、音频流及可选时长上限 → `{file_id}`（`pending→ready`） |
 | GET `/api/transcripts/{id}/audio?kind=playback\|original` | 权限校验后 302 到预签名 GET（TTL 1h，支持 Range） |
 | GET `/api/exports/{token}` | 校验签名后 302 到预签名 GET |
 | GET `/api/admin/storage/stats` | 按 kind/用户汇总用量、磁盘剩余、配额使用 TOP N |
@@ -127,12 +128,13 @@ class BlobStore(Protocol):
 
 **去重**
 
-- 客户端计算 sha256（大文件流式计算）；`complete` 时服务端校验大小与哈希。
+- 客户端计算 sha256（大文件流式计算）；`complete` 时服务端校验大小与哈希，并在同一临时快照上 ffprobe 检查音频流与 file_max_hours（默认 null=不限）。格式失败 415，超时长 413，之后从该快照写最终原件；探测只启用白名单协议与解复用器，临时快照即时删除。
 - 同 `owner_id + sha256 + kind=upload_original` 且 `status=ready`：直接复用已有 files.id，新建 file_references，ref_count += 1；不跨 owner 去重。
 - complete 以引用 id=upload_id 保证幂等；首次成功时间决定该引用的 30 天期限，重试不续期、不增加引用数。
 - 原件先上传 incoming.<ext>，complete 从同一校验快照写 original.<ext>；客户端预签名不能改写最终对象。incoming 留 deleted 注册记录，PUT 到期后加 24h 由清理服务删除，不计 ready 用量。
 - 创建转写原子消费当前用户一条未绑定的有效上传引用；没有可用引用返回 409 FILE_REFERENCE_UNAVAILABLE。另建转写需再 init/complete，最终仍复用对象。
 - 删除/清理仅释放 released_at 为空的对应引用，重算 ref_count 与下一到期时间；最后一条引用释放才删对象并置 deleted。对象删除失败保留待释放状态，重试幂等；访问有效期按当前转写的引用判定。
+- 删除转写时先在同一事务中软删除并将其有效引用标为到期，提交后通过 StorageService.release 逐条释放。存储不可用时由既有清理任务重试；留存策略调整不顺延已删除稿件的引用。已签发的对象地址仍受原有 TTL 约束。
 - 原件、播放、导出分别持有引用；更改原件期限不会释放播放引用。已存在引用的期限不会随系统默认值改变而自动重算（后台调整存量规则在 M4 实现）。
 
 ## 8. 配额、监控与告警
@@ -142,6 +144,8 @@ class BlobStore(Protocol):
 - 后台存储看板：按 kind 的用量与趋势、配额 TOP、MinIO 磁盘剩余。
 - 磁盘水位：80% 后台横幅 + 告警日志；90% 拒绝新上传（`STORAGE_BACKEND_UNAVAILABLE` 或配额错误，本实现选择 STORAGE_BACKEND_UNAVAILABLE）。
 - 每日孤儿巡检：对象存在但无 `files` 记录超 24h → 告警，不自动删除。
+
+M4-9：留存变更按 file_references.created_at 重算未释放的有限期引用、files 下一到期时间及稿件 audio_expires_at。0 天原件保留 15 分钟绑定窗口，绑定后即到期，清理跳过仍排队或执行转写的原件。按 storage + object_key 每批至多 500 条核查当前后端的受管前缀；以对象最后修改时间判定是否超过 24 小时。Celery Beat 每小时整点清理，UTC 03:30 巡检；手动命令与演练见 backend/README.md。
 
 ## 9. 部署（MinIO）
 
@@ -220,6 +224,18 @@ services:
 
 M1-11 交付驱动、注册表/引用表、两段式上传与绑定服务、转码与临时 WAV 生命周期、配额统计、手动清理 CLI。为保留完整外键，迁移提前创建详细设计已有的 folders/transcripts/live_sessions、system_settings、audit_logs，不提前开放业务 API。
 
-M1-4 接入 init/content/complete 的鉴权 API 与 ffprobe 上传校验；M1-8 接入完整成员权限与播放 302；M4-7 提供统计看板，M4-9 接入定时清理与孤儿告警。M1-11 使用服务调用 + 真实 PUT/GET 验证存储能力，不将这些后续任务的页面或接口宣称验收通过。
+M1-4 已接入 init/content/complete 的鉴权 API 与 ffprobe 上传校验，验收见 reports/m1-4.md；M1-8 接入完整成员权限与播放 302；M4-7 提供统计看板，M4-9 接入定时清理与孤儿告警。M1-11 使用服务调用 + 真实 PUT/GET 验证存储能力，不将这些后续任务的页面或接口宣称验收通过。
 
 开发 MinIO 固定官方镜像摘要，端口 59000/59001（可通过 MINIO_PORT/MINIO_CONSOLE_PORT 覆盖），私有桶 voxnote，独立持久卷。CORS 显式允许开发前端 Origin；生产使用实际前端 Origin。原始测试报告只存 .artifacts/ 或 CI artifact。
+
+M1-5 已将有效转写上传引用的原件下载、字节 / 哈希检查及归一化上下文接入任务基础（reports/m1-5.md）；临时下载副本始终清除，WAV 成功删除 / 失败保留 24h，均不注册为持久对象。完整 ASR 与产物生成由 M1-6/7 实现。
+
+M1-6 的 ASR 只消费归一化上下文提供的临时 AudioRef，不新增绕过注册表的产品原件入口；真实 worker 的 mock 识别继续验证成功 WAV 清理。模型权重为独立部署资源，使用只读模型卷，不进入用户文件 / 配额；手动真模型脚本的本机测试素材仅作显式验收输入，不能替代产品上传协议。
+
+M1-8 已接入当前用户/成员读取鉴权与播放端点。默认 302 保持不变；SPA 使用 `redirect=false` 获取 `{url,expires_at}` 后交给原生播放器，签名 TTL 与权限相同。原件/播放文件依各自 FileReference 的有效期判定；原件到期不阻止播放音频。Range 请求由对象存储响应 206，JWT 不进入媒体 URL。详情见详细设计 M1-8 补充及 reports/m1-8.md。
+
+M2-1～3 交付实时状态、采集与 VAD 切分，音频仅在进程内有界缓冲（30s ring、12s 当前段及最近切分）；没有新增文件落盘或对象直写入口。save_audio 的持久录音、恢复 PCM 生命周期和 live_recording 注册/引用将在 M2-7 接通，并继续通过 FileReferences / BlobStore。会话配置快照为数据库加密配置元数据，不属于用户文件；采集令牌只存哈希。验收见 reports/m2-3.md。
+
+M2-7 已接通归档：仅保存录音时为采集创建私有临时 WAV（含静音，结束或失败时清理），转码 AAC 后通过 `StorageService.register_product` 写入 `live/{sid}/recording.m4a`，kind 为 `live_recording`。一条引用同时关联稿件和会话，继承播放音频的配额与留存。空会话或未开启保存时不产生录音对象，完成稿件标明 `audio_saved=false`。临时 WAV 不作为重启恢复源。
+
+M3-7 导出由 `StorageService.register_product` 写入 `exports/{job_id}/{filename}`，登记 `kind=export` 与稿件引用，归稿件所有者，按 `export_retention_days` 独立留存（默认 7 天）。`jobs.output_id` 指向产物。MinIO 与 local 下载均返回附件文件名；兑换时按剩余签名和文件有效期限制预签名时长。对象不可公开访问。

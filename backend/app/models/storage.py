@@ -112,6 +112,7 @@ class LiveSession(Identity, Timestamps, Base):
     transcript_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("transcripts.id", ondelete="SET NULL")
     )
+    engine_snapshot_encrypted: Mapped[str | None] = mapped_column(Text)
     capture_token_hash: Mapped[str | None] = mapped_column(String(255))
     source_type: Mapped[str | None] = mapped_column(String(16))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

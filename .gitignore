@@ -22,6 +22,8 @@ uploads/
 exports/
 data/
 logs/
+/models/
+/backend/models/
 
 # ---- IDE / 系统 ----
 .idea/
@@ -42,6 +44,7 @@ coverage/
 
 # 可重新生成的本地验收产物；CI 通过 Actions artifacts 归档
 .artifacts/
+/deploy/state/
 test-results/
 playwright-report/
 blob-report/

@@ -37,4 +37,7 @@ async def local_object(
         await store.stat(key)
     except FileNotFoundError:
         raise AppError(ErrorCode.NOT_FOUND, "文件不存在") from None
-    return FileResponse(store.path(key))
+    return FileResponse(
+        store.path(key),
+        filename=key.split("/")[-1] if key.startswith("exports/") else None,
+    )

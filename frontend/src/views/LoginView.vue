@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NCard, NForm, NFormItem, NInput, NAlert } from 'naive-ui'
+import { localTarget } from '../router/guard'
+import { NButton, NCard, NForm, NFormItem, NInput } from 'naive-ui'
 import { createApi } from '../api/client'
+import { errorMessage } from '../api/errors'
+import { useTranscriptsStore } from '../stores/transcripts'
 import { useAuthStore, type AuthSession } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -23,27 +26,21 @@ async function login() {
       username: username.value,
       password: password.value,
     })
+    useTranscriptsStore().clear()
     auth.setSession(data)
-    const target = route.query.redirect
-    await router.replace(
-      typeof target === 'string' &&
-        target.startsWith('/') &&
-        !target.startsWith('//')
-        ? target
-        : '/',
-    )
-  } catch {
-    error.value = '登录未成功，请检查账号或稍后重试。'
+    await router.replace(localTarget(route.query.redirect))
+  } catch (cause) {
+    error.value = errorMessage(cause)
   } finally {
     busy.value = false
+    password.value = ''
   }
 }
 </script>
 <template>
-  <main>
+  <main class="auth-page">
     <NCard title="声笺 · 登录">
       <p>团队内部语音转写工作台</p>
-      <NAlert type="info">账号登录暂未开放。</NAlert>
       <NForm @submit.prevent="login">
         <NFormItem label="用户名"
           ><NInput

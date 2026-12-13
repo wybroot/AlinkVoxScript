@@ -12,6 +12,7 @@ export default ts.config(
   {
     files: ['**/*.vue'],
     languageOptions: { parserOptions: { parser: ts.parser } },
+    rules: { 'no-undef': 'off' }, // TypeScript validates DOM globals in script setup.
   },
   {
     rules: {

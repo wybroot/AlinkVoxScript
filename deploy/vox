@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+export VOX_STATE=${VOX_STATE:-$PWD/state}
+export VOX_MODELS=${VOX_MODELS:-$VOX_STATE/models}
+case "$VOX_STATE" in /*) ;; *) exit 2 ;; esac
+dc() {
+    local flags=(-f docker-compose.prod.yml)
+    if [[ ${VOX_GPU:-0} = 1 ]]; then flags+=(-f docker-compose.gpu.yml); fi
+    docker compose --env-file "$VOX_STATE/config.env" "${flags[@]}" "$@"
+}
+if [[ ${1:-} == backup ]]; then
+    out=${2:?provide an absolute path to a new backup directory}
+    [[ "$out" = /* && "$out" != "$VOX_STATE/objects"* ]]
+    mkdir -m 700 "$out"
+    busy=$(dc exec -T postgres psql -U vox -Atc "SELECT EXISTS(SELECT FROM jobs WHERE status IN ('running','queued')) OR EXISTS(SELECT FROM live_sessions WHERE status IN ('live','ending'))")
+    [[ "$busy" = f ]] || { echo "存在活跃会话或作业，稍后重试" >&2; exit 1; }
+    trap 'dc start minio api worker beat web' EXIT
+    dc stop web beat api worker minio
+    dc exec -T postgres pg_dump -U vox -Fc vox > "$out/vox.dump"
+    tar -C "$VOX_STATE" -cf "$out/files.tar" objects config.env tls
+    (cd "$out" && sha256sum vox.dump files.tar > SHA256SUMS)
+    exit
+fi
+if [[ ${1:-} != up || $# != 1 ]]; then
+    dc "$@"
+    exit
+fi
+mkdir -p "$VOX_STATE"/{tls,objects,scratch} "$VOX_MODELS"
+cfg="$VOX_STATE/config.env"
+if [[ ! -e "$cfg" ]]; then
+    host=${VOX_HOST:-localhost}
+    port=${VOX_PORT:-8443}
+    [[ "$host" =~ ^[a-zA-Z0-9.-]+$ && "$port" =~ ^[0-9]+$ ]]
+    {
+        for key in PG_PASSWORD REDIS_PASSWORD MINIO_PASSWORD SECRET_KEY; do
+            printf '%s=%s\n' "$key" "$(openssl rand -hex 32)"
+        done
+        printf 'MINIO_USER=vox%s\n' "$(openssl rand -hex 8)"
+        printf 'FERNET_KEY=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_')"
+        printf 'VOX_PORT=%s\nVOX_BIND=%s\n' "$port" "${VOX_BIND:-127.0.0.1}"
+        printf 'PUBLIC_URL=https://%s%s\n' "$host" "$(if [[ "$port" != 443 ]]; then printf ':%s' "$port"; fi)"
+    } > "$cfg.new"
+    mv "$cfg.new" "$cfg"
+fi
+if ! grep -q '^ASR_SERVICE_TOKEN=' "$cfg"; then
+    printf 'ASR_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)" >> "$cfg"
+fi
+if [[ ! -e "$VOX_STATE/tls/server.key" && ! -e "$VOX_STATE/tls/server.crt" ]]; then
+    host=$(sed -n 's|^PUBLIC_URL=https://\([^:]*\).*|\1|p' "$cfg")
+    san=DNS
+    if [[ "$host" =~ ^[0-9.]+$ ]]; then san=IP; fi
+    openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=$host" \
+        -addext "subjectAltName=$san:$host" -keyout "$VOX_STATE/tls/server.key" -out "$VOX_STATE/tls/server.crt"
+fi
+if [[ ! -e "$VOX_STATE/admin.password" ]]; then openssl rand -hex 20 > "$VOX_STATE/admin.password"; fi
+dc build api web
+dc up -d --wait postgres redis minio
+dc run --rm -T --no-deps --user 0 api chown 10001:10001 /data
+dc run --rm -T --no-deps api alembic upgrade head
+dc run --rm -T --no-deps api python -m app.services.storage.initialize
+dc run --rm -T --no-deps api python -m app.cli seed-admin --username admin --display-name 管理员 --password-stdin < "$VOX_STATE/admin.password"
+dc run --rm -T --no-deps api python -m app.services.engines --provider faster_whisper --model "${VOX_MODEL:-large-v3}"
+dc up -d --no-build --wait
+sed -n '/^PUBLIC_URL=/p' "$cfg"

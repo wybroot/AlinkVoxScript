@@ -1,39 +1,25 @@
-"""Administrative/manual storage operations before M4-9 adds scheduling."""
+"""Manual maintenance and read-only retention preview."""
 
 import argparse
 import asyncio
 import json
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import get_settings
-from app.core.db import create_engine
-from app.services.media import cleanup_scratch
-from app.services.storage.blob import create_stores
-from app.services.storage.service import StorageService
+from app.workers import maintenance
 
 
-async def execute(operation: str) -> None:
-    settings = get_settings()
-    engine = create_engine(settings)
-    try:
-        async with AsyncSession(engine) as session, session.begin():
-            service = StorageService(session, create_stores(settings), settings)
-            if operation == "stats":
-                print(json.dumps(await service.stats(), ensure_ascii=False))
-            else:
-                released = await service.cleanup()
-                scratch = await cleanup_scratch(settings.storage_dir / "tmp")
-                print(
-                    json.dumps(
-                        {"released_references": released, "scratch_removed": scratch}
-                    )
-                )
-    finally:
-        await engine.dispose()
+async def execute(operation: str, *, dry_run: bool = False) -> None:
+    result = await maintenance.execute(get_settings(), operation, dry_run=dry_run)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=["stats", "cleanup", "orphans"])
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    asyncio.run(execute(args.operation, dry_run=args.dry_run))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["stats", "cleanup"])
-    asyncio.run(execute(parser.parse_args().operation))
+    main()

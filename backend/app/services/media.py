@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import shutil
 import tempfile
 import time
@@ -31,24 +32,53 @@ async def run_media(*args: str) -> bytes:
     return stdout
 
 
-async def probe(path: Path) -> dict[str, Any]:
-    result: dict[str, Any] = json.loads(
-        await run_media(
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_streams",
-            "-show_format",
-            "-of",
-            "json",
-            str(path),
+async def probe(path: Path, *, untrusted: bool = False) -> dict[str, Any]:
+    async with asyncio.timeout(60 if untrusted else 3600):
+        result: dict[str, Any] = json.loads(
+            await run_media(
+                "ffprobe",
+                "-v",
+                "error",
+                *(
+                    (
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-format_whitelist",
+                        "mp3,wav,mov,aac,flac,ogg,matroska,avi",
+                    )
+                    if untrusted
+                    else ()
+                ),
+                "-select_streams",
+                "a:0",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+                str(path),
+            )
         )
-    )
     if not result.get("streams"):
         raise AppError(ErrorCode.FILE_FORMAT_UNSUPPORTED, "文件没有音频流")
     return result
+
+
+async def validate_upload(path: Path, *, max_hours: float | None) -> None:
+    try:
+        metadata = await probe(path, untrusted=True)
+    except TimeoutError:
+        raise AppError(ErrorCode.FILE_FORMAT_UNSUPPORTED, "媒体探测超时") from None
+    if max_hours is not None:
+        try:
+            duration = float(metadata["format"]["duration"])
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise AppError(
+                ErrorCode.FILE_FORMAT_UNSUPPORTED, "无法确定文件时长"
+            ) from None
+        if duration > max_hours * 3600:
+            raise AppError(ErrorCode.FILE_TOO_LARGE, "文件超过时长上限")
 
 
 async def playback(source: Path, destination: Path) -> int:
@@ -112,7 +142,9 @@ async def normalized(source: Path, scratch: Path) -> AsyncIterator[Path]:
         await asyncio.to_thread(shutil.rmtree, folder)
 
 
-async def cleanup_scratch(scratch: Path, *, now: float | None = None) -> int:
+async def cleanup_scratch(
+    scratch: Path, *, now: float | None = None, dry_run: bool = False
+) -> int:
     now = now if now is not None else time.time()
     removed = 0
     if not await asyncio.to_thread(scratch.exists):
@@ -125,6 +157,7 @@ async def cleanup_scratch(scratch: Path, *, now: float | None = None) -> int:
             and marker.is_file()
             and now - marker.stat().st_mtime >= 86400
         ):
-            await asyncio.to_thread(shutil.rmtree, folder)
+            if not dry_run:
+                await asyncio.to_thread(shutil.rmtree, folder)
             removed += 1
     return removed

@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import quote, urlencode, urlsplit
@@ -20,6 +21,7 @@ from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode
 
 CHUNK = 256 * 1024
+PREFIXES = ("uploads", "playback", "live", "exports")
 
 
 def validate_key(key: str) -> str:
@@ -30,7 +32,7 @@ def validate_key(key: str) -> str:
         or "\\" in key
         or "\x00" in key
         or any(part in {".", "..", ""} for part in key.split("/"))
-        or path.parts[0] not in {"uploads", "playback", "live", "exports"}
+        or path.parts[0] not in PREFIXES
     ):
         raise ValueError("Invalid object key")
     return key
@@ -43,6 +45,7 @@ class BlobStat:
 
 
 class BlobStore(Protocol):
+    def older_than(self, cutoff: float) -> Iterator[str]: ...
     async def put_stream(
         self, key: str, stream: AsyncIterator[bytes], *, content_type: str
     ) -> None: ...
@@ -71,11 +74,34 @@ def storage_errors() -> Iterator[None]:
         ) from None
 
 
+async def old_keys(store: BlobStore, cutoff: float) -> AsyncIterator[list[str]]:
+    keys = store.older_than(cutoff)
+    with storage_errors():
+        while batch := await asyncio.to_thread(lambda: list(islice(keys, 500))):
+            yield batch
+
+
 class LocalBlobStore:
     def __init__(self, root: Path, secret: str, base_url: str) -> None:
         self.root = root.resolve()
         self.secret = secret.encode()
         self.base_url = base_url.rstrip("/")
+
+    def older_than(self, cutoff: float) -> Iterator[str]:
+        for prefix in PREFIXES:
+            folder = self.root / prefix
+            if folder.is_symlink():
+                continue
+            for path in folder.rglob("*"):
+                try:
+                    if (
+                        not path.is_symlink()
+                        and path.is_file()
+                        and path.stat().st_mtime < cutoff
+                    ):
+                        yield path.relative_to(self.root).as_posix()
+                except FileNotFoundError:
+                    continue
 
     def path(self, key: str) -> Path:
         path = self.root / validate_key(key)
@@ -186,6 +212,18 @@ class S3BlobStore:
         self.signer = client(settings.s3_public_endpoint)
         self.bucket = settings.s3_bucket
 
+    def older_than(self, cutoff: float) -> Iterator[str]:
+        for prefix in PREFIXES:
+            for obj in self.client.list_objects(
+                self.bucket, prefix=prefix + "/", recursive=True
+            ):
+                if (
+                    obj.object_name
+                    and obj.last_modified
+                    and obj.last_modified.timestamp() < cutoff
+                ):
+                    yield obj.object_name
+
     async def put_stream(
         self, key: str, stream: AsyncIterator[bytes], *, content_type: str
     ) -> None:
@@ -251,6 +289,12 @@ class S3BlobStore:
                 self.bucket,
                 key,
                 expires=timedelta(seconds=ttl),
+                response_headers={
+                    "response-content-disposition": "attachment; filename*=UTF-8''"
+                    + quote(key.split("/")[-1])
+                }
+                if key.startswith("exports/")
+                else None,
             )
 
 

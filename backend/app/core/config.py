@@ -24,12 +24,15 @@ class Settings(BaseSettings):
     s3_secret_key: SecretStr = SecretStr("minio-dev-password")
     presign_put_ttl_seconds: int = Field(default=900, gt=0, le=604800)
     presign_get_ttl_seconds: int = Field(default=3600, gt=0, le=604800)
-    public_base_url: str = "http://localhost:5173"
+    public_base_url: str = "http://localhost:5180"
     access_token_ttl_minutes: int = Field(default=15, gt=0)
     refresh_token_ttl_days: int = Field(default=7, gt=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     asr_device: Literal["cpu", "cuda"] = "cpu"
     whisper_model_dir: Path = Path("/models")
+    asr_service_url: str = ""
+    asr_service_token: SecretStr = SecretStr("")
+    pyannote_python: Path = Path("/opt/pyannote/bin/python")
 
 
 @lru_cache

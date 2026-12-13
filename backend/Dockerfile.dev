@@ -5,5 +5,12 @@ WORKDIR /app
 RUN apt-get update -qq && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY requirements.lock ./
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.lock
+RUN apt-get update -qq && apt-get install -y --no-install-recommends fonts-noto-cjk libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 && rm -rf /var/lib/apt/lists/*
+ARG WITH_PYANNOTE=0
+COPY requirements-diarization.txt ./
+RUN if [ "$WITH_PYANNOTE" = "1" ]; then \
+    python -m venv /opt/pyannote && \
+    /opt/pyannote/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchaudio==2.5.1 && \
+    /opt/pyannote/bin/pip install --no-cache-dir -r requirements-diarization.txt; fi
 COPY . .
-CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--ws", "websockets-sansio", "--ws-max-size", "65536", "--ws-max-queue", "16", "--no-access-log", "--no-proxy-headers"]

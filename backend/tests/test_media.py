@@ -54,3 +54,64 @@ async def test_corrupt_media_rejected(tmp_path: Path) -> None:
     with pytest.raises(AppError) as error:
         await playback(source, tmp_path / "bad.m4a")
     assert error.value.code == ErrorCode.FILE_FORMAT_UNSUPPORTED
+
+
+@pytest.mark.parametrize(
+    "extension,codec",
+    [
+        ("mp3", "libmp3lame"),
+        ("wav", "pcm_s16le"),
+        ("m4a", "aac"),
+        ("aac", "aac"),
+        ("flac", "flac"),
+        ("ogg", "libvorbis"),
+        ("mp4", "aac"),
+        ("mov", "aac"),
+        ("mkv", "flac"),
+        ("avi", "pcm_s16le"),
+    ],
+)
+async def test_upload_demuxer_whitelist_supports_all_formats(
+    tmp_path: Path, extension: str, codec: str
+) -> None:
+    from app.services.media import validate_upload
+
+    source = tmp_path / ("audio." + extension)
+    await run_media(
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.1",
+        "-c:a",
+        codec,
+        str(source),
+    )
+    await validate_upload(source, max_hours=None)
+
+
+async def test_upload_probe_timeout_and_unknown_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import media
+
+    async def timed_out(*args: object, **kwargs: object) -> dict[str, object]:
+        raise TimeoutError
+
+    monkeypatch.setattr(media, "probe", timed_out)
+    with pytest.raises(AppError) as error:
+        await media.validate_upload(tmp_path / "unused.wav", max_hours=None)
+    assert error.value.code == ErrorCode.FILE_FORMAT_UNSUPPORTED
+    from unittest.mock import AsyncMock
+
+    for duration in [None, "NaN", "-1", "invalid"]:
+        monkeypatch.setattr(
+            media,
+            "probe",
+            AsyncMock(return_value={"streams": [{}], "format": {"duration": duration}}),
+        )
+        with pytest.raises(AppError) as error:
+            await media.validate_upload(tmp_path / "unused.wav", max_hours=1)
+        assert error.value.code == ErrorCode.FILE_FORMAT_UNSUPPORTED

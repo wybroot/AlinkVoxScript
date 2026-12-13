@@ -1,5 +1,15 @@
 # 依赖许可证登记
 
+M4-15 引入前登记：jsonschema 4.25.1（MIT）校验结构化摘要，传递依赖 attrs（MIT）、jsonschema-specifications（MIT）、referencing（MIT）、rpds-py（MIT）。版本锁定在 backend/requirements.lock，发行许可随 Python 包保留。
+
+M4-11：独立采集脚本复用下列已登记的 websockets 17.4 和系统 FFmpeg（仅子进程调用），不分发 FFmpeg 二进制或驱动。
+
+M2-8 引入前登记：`@lucide/vue@1.90.0`（旧名 lucide-vue-next 已弃用），npm 发行元数据为 ISC，图标随包保留 Lucide / Feather 许可声明，依据 [上游许可](https://github.com/lucide-icons/lucide/blob/main/LICENSE)。二维码使用已登记的 Naive UI NQrCode。
+
+M2-2 引入前登记：`websockets==17.4`（BSD-3-Clause），用于 Uvicorn 的 WebSocket Sans-I/O 协议实现及真实网络验收客户端；依据 [官方发行元数据](https://pypi.org/project/websockets/17.4/) 和 [上游许可](https://github.com/python-websockets/websockets/blob/main/LICENSE)。不引入额外传递依赖，安装后核对发行包许可并同步 Python TSV。
+
+M1-7 引入前登记：cryptography 51.0.1（Apache-2.0 OR BSD-3-Clause），Fernet 用于引擎配置和任务快照加密；依据 https://github.com/pyca/cryptography/blob/main/LICENSE 。传递依赖 cffi / pycparser 沿用锁定版本，安装后核对发行包元数据。
+
 引入前登记；实际安装后从包元数据核对并生成清单。应用代码原创，不复制同类项目代码。锁文件固定版本，升级时重新核查。
 
 | 依赖 | 许可证 | 官方依据 |
@@ -37,3 +47,24 @@ Redis 固定 7.2 系列，避免浮动 `redis:7` 切换到不同许可；数据�
 - Playwright 驱动（Apache-2.0）仅安装于临时验收目录，复用已有 Chromium 执行浏览器自测，不进入产品依赖。
 - 未复制 AGPL 项目代码。M1-11 已引入独立 MinIO 服务与 FFmpeg（许可见上）；ASR、LLM、分离、字体与模型等后续依赖仍须在对应里程碑登记版本与许可。
 - Node 20 容器的 `npm ci` 审计为 0 项漏洞。此项是本期快照，不替代升级时重新核查。
+
+M1-2：PyJWT 2.15.1（MIT）从已有锁文件中的传递依赖提升为直接依赖；依据 https://github.com/jpadilla/pyjwt/blob/master/LICENSE ，版本与许可已在 Python TSV 登记。
+
+### M1-5 引入前登记
+
+- Celery（5.6.3，配套 kombu 5.6.2，保留既有 redis-py 5.3.1）：BSD-3-Clause，官方依据 https://github.com/celery/celery/blob/main/LICENSE 。按既定设计使用 Redis broker；新增传递依赖已逐包核对 SPDX / License 元数据及发行包 LICENSE，并同步锁文件与 Python TSV。amqp / billiard / vine / click-plugins / prompt-toolkit 为 BSD 系许可，click-didyoumean / click-repl / tzlocal / wcwidth 为 MIT，python-dateutil 为 BSD-3-Clause，tzdata 为 Apache-2.0；Celery / Kombu 为 BSD-3-Clause。broker 只使用既定 Redis；amqp 为 Kombu 自身传递依赖，不部署其他 broker。
+
+### M1-6 引入前登记
+
+- `faster-whisper==1.2.1`：MIT，依据 https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/LICENSE 。CTranslate2 为 MIT，内置 Silero VAD 为 MIT；ONNX Runtime 为 MIT，tokenizers / huggingface-hub 为 Apache-2.0。安装后逐包核对传递依赖、版本和发行包许可，并同步 Python TSV。
+- PyAV：BSD-3-Clause，依据 https://github.com/PyAV-Org/PyAV/blob/main/LICENSE.txt ；实际 18.1.1 Linux wheel 的 libavcodec_license 返回「LGPL version 3 or later」，构建参数与返回值已存核查记录。须保留 FFmpeg 第三方声明和对应上游源码获取方式，不将其许可等同于 Python 包本身。
+- 本机真实验证拟用 `Systran/faster-whisper-tiny`（MIT），依据 https://huggingface.co/Systran/faster-whisper-tiny 。生产默认 large-v3 权重许可依据 https://huggingface.co/Systran/faster-whisper-large-v3 。模型只进入忽略的本地验收目录或模型卷，不提交权重和音频产物；无模型时不自动联网下载，也不静默回退 mock。
+- 实际安装核对：新增 17 包，具体版本见 Python TSV；既有锁定版本未变。filelock / truststore / PyYAML 为 MIT，fsspec / httpx2 / httpcore2 / protobuf 为 BSD-3-Clause，hf-xet / flatbuffers 为 Apache-2.0。tqdm 为 MPL-2.0 AND MIT，原样使用并保留许可与源码链接；numpy 自身 BSD-3-Clause，wheel 内含 OpenBLAS、GCC runtime exception、libquadmath 等声明，随 wheel 保留全部第三方许可（https://github.com/numpy/numpy/blob/main/LICENSE.txt）。PyAV 的 FFmpeg 分发说明见 https://pyav.org/docs/stable/overview/installation.html ，ONNX Runtime 的 ThirdPartyNotices.txt 随发行包保留。原始核查记录位于忽略目录 .artifacts/m1-6/dependency-metadata.log。
+
+M1-9 引入 `hash-wasm==4.13.0`（MIT，[上游许可证](https://github.com/Daninet/hash-wasm/blob/master/LICENSE)）；安装前通过 npm 官方元数据核对版本/许可证/仓库。用于浏览器逐块计算上传文件 SHA-256，避免 2GB 文件整份读入内存，只调用原包 API。初次登记命令路径错误，已立即补齐本记录。
+
+M3-7：导出依赖在安装前通过 pip dry-run 和 wheel 许可文件核对，锁定见 reports/licenses-python.tsv。python-docx (MIT)、WeasyPrint 与 Jinja2 (BSD) 用于 Word、PDF 排版；Pyphen 原样使用，保留其三许可及内置字典的独立声明。Debian 运行库 Pango (LGPL)、HarfBuzz (MIT 系列)、Noto CJK 字体 (OFL) 以系统包安装，保留各包版权文件。
+
+M4-1：可选分离环境使用 [pyannote.audio 3.3.2](https://pypi.org/project/pyannote.audio/3.3.2/)（MIT），PyTorch/torchaudio（BSD 类），与主环境隔离。模型按 [speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1) 和 segmentation-3.0 各自的访问条件单独准备，不随仓库分发。本机未安装此可选环境，打包前需复核实际传递依赖和权重许可。M4-3 使用已登记的 httpx，无新增 SDK。
+
+M4-5：npm 元数据核验 marked 16.4.2（MIT）与 DOMPurify 3.5.1（MPL-2.0 或 Apache-2.0，使用 Apache-2.0），用于摘要 Markdown 转换和展示前清洗。

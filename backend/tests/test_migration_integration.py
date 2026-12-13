@@ -4,10 +4,11 @@ import os
 import subprocess
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.models import User
+from app.models import SummaryTemplate, SystemSetting, User
 
 pytestmark = pytest.mark.integration
 
@@ -25,6 +26,16 @@ async def test_migration_roundtrip_and_user_constraints(isolated_database: str) 
     engine = create_async_engine(url)
     try:
         async with engine.begin() as connection:
+            default = await connection.scalar(
+                select(SystemSetting.value).where(
+                    SystemSetting.key == "streaming_strategy"
+                )
+            )
+            assert default == "fixed_window"
+            names = await connection.scalars(
+                select(SummaryTemplate.name).order_by(SummaryTemplate.id)
+            )
+            assert list(names) == ["会议纪要", "待办提取", "关键词"]
             row = (
                 await connection.execute(
                     User.__table__.insert()
