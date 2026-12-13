@@ -285,6 +285,7 @@ CREATE TABLE summary_templates (
 );
 
 CREATE TABLE summaries (
+  source_version integer, -- 0014：生成摘要时读取的稿件版本，旧数据未知
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   transcript_id uuid NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
   template_id uuid REFERENCES summary_templates(id) ON DELETE SET NULL,
@@ -492,6 +493,7 @@ CREATE TABLE system_settings (
 - 设置新密码至少 8 个字符，UTF-8 编码最多 72 字节且不含 NUL；不静默截断、不预哈希后伪装成原 bcrypt。非法新密码返回 VALIDATION_ERROR，校验非法输入或损坏哈希视为凭据不匹配。
 - 凭据服务将用户名不存在/密码错误统一为 AUTH_INVALID_CREDENTIALS；不存在用户也执行同成本占位 bcrypt 校验。密码正确后才检查 disabled，返回 ACCOUNT_DISABLED；must_change_password 不阻止验证登录凭据，M1-2 限制后续业务访问。
 - 管理员初始化：`python -m app.cli seed-admin --username <name> --display-name <name>`。默认通过终端隐藏输入并确认；`--password-stdin` 从标准输入读取一行，去掉一个末尾换行，保留密码中的空格；不提供密码命令参数或默认管理员密码。
+- 开发 Compose 在 API 和 worker 启动前通过 db-init 迁移并检查用户表；仅空表自动创建 admin，随机临时密码保存在开发数据卷 /data/admin.password（0600），首登强制改密。已有账号不改动，生产初始化仍由 deploy/vox 负责。
 - username/display_name 为 1–64 个字符且不全为空白，不含控制字符；username 不接受两端空白，不自动大小写转换。
 - 种子创建 role=admin、status=active、must_change_password=true；同名活动管理员重复执行返回原 id、created=false，不改密码、显示名或首登标志。同名普通用户或禁用管理员返回 VERSION_CONFLICT，不提权、不启用账号。
 - 数据库唯一用户名约束与 ON CONFLICT 保证并发初始化只创建一次；CLI 事务成功提交后才报告创建成功，失败不输出密码、哈希、连接串或原始异常。
@@ -562,6 +564,11 @@ PUT /api/transcripts/{id}/segments
 
 ### 4.5 实时会话 `/api/live-sessions`
 
+- start、rotate-capture-token 可带查询参数 source_type=browser 或 agent。指定时固定来源，已绑定其他来源的轮换请求返回 409，不撤销原令牌。兼容未传参的旧客户端。详情中仅主持人可见 capture_connected（采集连接是否在线，未连接过时可为 null）和 received_ms。Agent 令牌不进 URL、本地存储或观众页。
+- 工作台按 q 搜索时，列表项 match_seq 返回首个正文命中段序号，只有标题命中则为 null。GET /api/transcripts/{id}/segments 可传 around_seq，从授权稿件中按实际排序计算目标所在页，优先于 page，仍返回原分页结构。
+- 同一接口支持 around_ms（0 至 2147483647 毫秒），定位到该时刻已开始的最后一段所在页；早于首段时返回第一页。参数优先级为 around_seq、around_ms、page。分页结果增加 next_start_ms，即下一页首段起点，末页为 null。播放器仅在开启跟随且越过当前加载范围时请求对应页，避免静音间隔重复请求。
+- 稿内查找 POST `/api/transcripts/{id}/matches`，请求体 `{"q":"关键词"}`（1–255 字符）。校验阅读权限后按段序返回命中段数组 `[{"seq":5,"count":2}]`，忽略大小写，按字面量统计不重叠的出现次数。前端按需加载目标页，段内逐处定位，不把正文随命中列表传输。
+
 | 方法/路径 | 说明 |
 |---|---|
 | POST / | `{title, language, diarize, save_audio, engine_id?, folder_id?}` → 201 会话（status=idle） |
@@ -572,6 +579,12 @@ PUT /api/transcripts/{id}/segments
 | POST /{id}/rotate-capture-token | 仅 host；轮换采集令牌（旧令牌立即失效） |
 
 ### 4.6 摘要、导出、任务
+
+- 0014 增加可空的 summaries.source_version。历史列表、单条摘要及 latest_summary 返回该字段；成功时保存生成提示词时在稿件读锁内取得的版本，不以排队或完成时的版本替代。原有数据不回填。页面提示来源与当前版本不一致，不自动重新生成。
+- 同一用户对同稿、同模板重复发起时，若仍有 queued/running 摘要任务，POST 返回原 job_id（202），不重复派发。模板和历史独立加载，查询失败可重查。
+- 任务通过 Jobs.finish 进入 failed 时，同事务写入 job.failed 审计，目标为任务 ID，detail 仅包含 type 和标准 error 码。自动重试中间态不记失败。后台审计按 action=job.failed 筛选。
+
+- 文件转写人工重试：详情 can_retry 仅对原件引用仍有效、最新任务失败或取消的稿件所有者为真。POST /api/jobs/{id}/retry 在所有者锁内复核最新任务和稿件，原件过期返回 410、状态变化返回 409、无权访问返回 404。成功返回 202 {transcript_id, job_id}。保留原稿件和旧任务，按当前默认引擎创建新快照，沿用语言和说话人设置；成功后按新任务计一次用量。审计 transcript.retry 关联前后任务。
 
 - GET /api/me/summary-preference 返回当前用户的 trigger（manual、auto 或 null）与系统 default。PUT 同路径只接受 trigger，传 null 恢复跟随系统。仅影响后续完成的转写，使用 §10.1 已有配置键。
 - 转写列表与详情的 active_session_id 仅对本人主持的 live/ending 会话返回 UUID，否则为 null。工作台据此返回主持台。实时会话失败后仅展示已确认段落；audio_saved=false 时不发起播放请求。
@@ -827,6 +840,8 @@ Agent 使用 FFmpeg 输入（ALSA / DirectShow），100ms 一包，子协议 pcm
 - 后台配置流地址（RTSP/SRT）与采样参数；`ffmpeg -i <url> -f s16le -ar 16000 -ac 1 -` 输出管道 → 注入 ingest。
 - 断流自动重连（退避 5s），状态上报会话面板。
 - 管理员 GET/PUT/DELETE `/api/admin/settings/audio-source`；PUT 传 `url`、可空 `channel`（1–8，不指定则混为单声道），加密保存；GET 仅返回 configured、protocol、channel。RTSP 走 TCP，SRT 输入为 MPEG-TS；读取 15 秒超时按断流处理。仅配置受信设备，部署侧限制服务出网及进程参数访问权限，URL 可能含设备凭据。
+- 管理员 POST `/api/admin/settings/audio-source/test`，只探测已保存的配置，未配置返回 409。记录审计后读取首个 100 ms 音频块并关闭拉流。成功返回 `{ok:true,silent:boolean}`，silent 仅表示本次采样全零；失败返回 `{ok:false,issue}`，issue 为 timeout、unavailable 或 no_audio，不回显设备地址、凭据和底层异常。
+- 主持人会话详情的 stream_issue 可为空，重连时提示上述原因或 disconnected（收音后断流），恢复接收后清除。
 - 管理员主持人 POST `/api/live-sessions/{sid}/start-stream`，返回 LiveInfo，source_type=stream，不签发采集令牌且禁止轮换；GET 会话详情向主持人返回 stream_status（connecting/receiving/reconnecting）和 received_ms（服务端累计样本时钟）。使用已有 stop 收尾。配置变更对后续启动生效。
 
 ### 7.4 实时引擎与投屏（M5）
@@ -886,6 +901,8 @@ Agent 使用 FFmpeg 输入（ALSA / DirectShow），100ms 一包，子协议 pcm
 - 版本号：`transcript.current_version` 单调递增；快照里保存的是**变更前**状态，version_no=变更前 current_version。
 - 锁定语义：锁定记录在最新版本的 `locked=true`；`current_version` 对应版本锁定时，后续编辑一律 423；解锁 = 新增版本（内容不变）+ 解锁标记，允许编辑。
 - 并发：批量编辑以 `base_version` 做乐观锁；两个编辑者同时保存，后者 409。
+- 手动快照 POST /versions、历史恢复 POST /versions/{no}/restore、说话人更新 PATCH /speakers/{sid} 支持正整数查询参数 `base_version`。工作台发送当前工作副本版本号，恢复路径中的 no 仍为历史来源。后端在稿件行锁内校验基线，过期返回 409 VERSION_CONFLICT，不新增快照。兼容未传基线的旧调用，其行为保持不变。
+- 编辑期间遇到权限变更或锁定导致的保存失败时保留页面内草稿，暂停提交。加载最新稿时重新检查权限和锁定状态，按段序及字段合并；采用最新稿只替换冲突字段，其余本地修改继续保留。
 - 恢复历史版本：以快照内容替换工作副本（重新分配 speaker 映射），生成新版本，不删除历史。
 
 ---

@@ -79,11 +79,12 @@ async function cancel() {
 }
 function show() {
   open.value = true
-  if (job.value && !busy.value) {
-    busy.value = true
-    error.value = ''
-    void status()
-  }
+  if (job.value && !busy.value) retryStatus()
+}
+function retryStatus() {
+  busy.value = true
+  error.value = ''
+  void status()
 }
 function reset() {
   request++
@@ -135,6 +136,10 @@ function reset() {
       <NButton tag="a" :href="url" type="primary" @click="open = false"
         >下载文件</NButton
       >
+      <NButton @click="generate">重新生成</NButton>
+    </div>
+    <div v-else-if="job" class="options">
+      <NButton type="primary" @click="retryStatus">重试查询</NButton>
       <NButton @click="generate">重新生成</NButton>
     </div>
     <NButton v-else type="primary" @click="generate">生成文件</NButton>

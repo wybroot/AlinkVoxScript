@@ -132,6 +132,40 @@ async def complete(env: dict[str, Any], receipt: dict[str, Any]) -> httpx.Respon
     )
 
 
+async def test_cancel_returns_quota_and_cleans_staging(uploads: dict[str, Any]) -> None:
+    from app.services.storage.service import StorageService
+
+    env = uploads
+    client, headers = env["client"], env["headers"]
+    await policy(env, storage_quota_gb=len(DATA) / 1024**3)
+    receipt = await init(env)
+    url = "/api/uploads/" + receipt["upload_id"]
+    assert (await put(env, receipt)).status_code == 200
+    limits = (await client.get("/api/uploads/limits", headers=headers)).json()
+    assert limits["reserved_bytes"] == limits["quota_bytes"] == len(DATA)
+    assert limits["used_bytes"] == 0
+    assert (
+        await client.post("/api/uploads/init", headers=headers, json=metadata())
+    ).json()["code"] == "STORAGE_QUOTA_EXCEEDED"
+    for _ in range(2):
+        assert (await client.delete(url, headers=headers)).status_code == 204
+    assert (await complete(env, receipt)).status_code == 409
+    assert (await client.get("/api/uploads/limits", headers=headers)).json()[
+        "reserved_bytes"
+    ] == 0
+    async with env["factory"].begin() as db:
+        storage = StorageService(db, env["stores"], env["settings"])
+        record = await db.get(File, UUID(receipt["upload_id"]))
+        expires = record.expires_at
+        await storage.cleanup(now=expires + timedelta(hours=23))
+        store = env["stores"][record.storage]
+        assert (await store.stat(record.object_key)).size_bytes == len(DATA)
+        await storage.cleanup(now=expires + timedelta(hours=25))
+        with pytest.raises(FileNotFoundError):
+            await store.stat(record.object_key)
+    await init(env)
+
+
 @pytest.mark.parametrize("mode", ["direct", "proxy"])
 async def test_two_stage_validated_upload_and_immutable_original(
     uploads: dict[str, Any], mode: str
@@ -150,6 +184,11 @@ async def test_two_stage_validated_upload_and_immutable_original(
     result = await complete(env, receipt)
     assert result.status_code == 200
     file_id = UUID(result.json()["file_id"])
+    assert (
+        await env["client"].delete(
+            "/api/uploads/" + receipt["upload_id"], headers=env["headers"]
+        )
+    ).status_code == 409
     assert (await complete(env, receipt)).json() == result.json()
     async with env["factory"].begin() as db:
         record = await db.get(File, file_id)
@@ -319,6 +358,7 @@ async def test_authorization_isolation_expiry_and_bounded_proxy(
         )
     ).status_code == 204
     for method, url in [
+        ("DELETE", base),
         ("PUT", base + "/content"),
         ("POST", base + "/complete"),
         ("POST", "/api/uploads/" + str(uuid4()) + "/complete"),

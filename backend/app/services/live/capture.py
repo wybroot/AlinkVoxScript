@@ -46,6 +46,7 @@ class Connection:
 @dataclass
 class CaptureState:
     stream_status: str | None = None
+    stream_issue: str | None = None
     stream_task: asyncio.Task[None] | None = None
     recording: Recording | None = None
     finishing: bool = False

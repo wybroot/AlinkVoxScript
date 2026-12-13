@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { NButton, NPagination } from 'naive-ui'
-import { RefreshCw, Search } from '@lucide/vue'
+import { RefreshCw, Search, ListFilter } from '@lucide/vue'
 import { useApi } from '../api'
 import { errorMessage } from '../api/errors'
 const props = defineProps<{ kind: 'usage' | 'audit' | 'storage' }>()
@@ -92,6 +92,10 @@ async function load(p = 1) {
     busy.value = false
   }
 }
+function filterFailures() {
+  action.value = action.value === 'job.failed' ? '' : 'job.failed'
+  void load()
+}
 onMounted(() => load())
 </script>
 <template>
@@ -119,12 +123,22 @@ onMounted(() => load())
             v-model.trim="username"
             aria-label="操作人"
             placeholder="用户名"
-            maxlength="64" /><input
+            maxlength="64"
+          /><input
             v-model.trim="action"
             aria-label="操作"
             placeholder="操作，如 auth.login"
             maxlength="64"
-        /></template>
+          />
+          <NButton
+            :disabled="busy"
+            :type="action === 'job.failed' ? 'primary' : 'default'"
+            :aria-pressed="action === 'job.failed'"
+            @click="filterFailures"
+          >
+            <template #icon><ListFilter /></template>失败任务
+          </NButton>
+        </template>
         <NButton attr-type="submit" :loading="busy"
           ><template #icon><Search /></template>查询</NButton
         ></template
@@ -157,7 +171,10 @@ onMounted(() => load())
               {{ new Date(e.created_at).toLocaleString() }}</small
             >
           </div>
-          {{ e.target_type }} · 详情
+          <span v-if="e.action === 'job.failed'"
+            >{{ e.detail.type }} · {{ e.detail.error }}</span
+          >
+          <span v-else>{{ e.target_type }} · 详情</span>
         </summary>
         <p>目标 ID：{{ e.target_id || '无' }} · IP：{{ e.ip || '无' }}</p>
         <p v-for="(v, k) in e.detail" :key="k">{{ k }}：{{ v }}</p>

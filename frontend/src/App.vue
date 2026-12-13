@@ -1,16 +1,57 @@
 <script setup lang="ts">
 import { NConfigProvider, NMessageProvider, zhCN, dateZhCN } from 'naive-ui'
+import { useAuthStore } from './stores/auth'
+const auth = useAuthStore()
+const theme = {
+  common: {
+    primaryColor: '#076b75',
+    primaryColorHover: '#09808b',
+    primaryColorPressed: '#07525e',
+    primaryColorSuppl: '#09808b',
+    borderRadius: '7px',
+    borderColor: '#d9e2e7',
+    dividerColor: '#e6ebee',
+    textColorBase: '#162f40',
+    textColor1: '#142d3e',
+    textColor2: '#314a5a',
+    textColor3: '#637887',
+    fontFamily:
+      'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+    heightMedium: '38px',
+    heightLarge: '44px',
+  },
+  Button: { fontWeight: '500' },
+  Card: { borderRadius: '8px', titleFontSizeMedium: '17px' },
+}
 </script>
 <template>
-  <NConfigProvider :locale="zhCN" :date-locale="dateZhCN">
-    <NMessageProvider><RouterView /></NMessageProvider>
+  <NConfigProvider
+    :locale="zhCN"
+    :date-locale="dateZhCN"
+    :theme-overrides="theme"
+  >
+    <NMessageProvider
+      ><RouterView
+        v-if="auth.session || $route.path === '/login'"
+        :key="$route.name === 'live-viewer' ? $route.path : undefined"
+    /></NMessageProvider>
   </NConfigProvider>
 </template>
 <style>
 :root {
-  font-family: system-ui, 'PingFang SC', sans-serif;
-  color: #20303b;
-  background: #f3f6f8;
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei',
+    system-ui,
+    sans-serif;
+  color: #162f40;
+  background: #f6f8fa;
+  font-size: 15px;
+  -webkit-font-smoothing: antialiased;
 }
 body {
   margin: 0;
@@ -19,23 +60,21 @@ body {
   box-sizing: border-box;
 }
 a {
-  color: #117b65;
+  color: #076b75;
   text-decoration: none;
 }
 a:hover {
   text-decoration: underline;
 }
 main {
-  max-width: 1040px;
+  max-width: 1192px;
   margin: 0 auto;
-  padding: 28px 28px 80px;
-}
-.auth-page {
-  max-width: 460px;
-  margin: 10vh auto;
+  padding: 0 36px 80px;
 }
 h1 {
-  font-size: 27px;
+  font-size: 26px;
+  font-weight: 660;
+  line-height: 1.35;
   margin: 0 0 8px;
   overflow-wrap: anywhere;
 }
@@ -43,7 +82,7 @@ p {
   line-height: 1.7;
 }
 .muted {
-  color: #687986;
+  color: #627585;
   font-size: 14px;
 }
 .error {
@@ -51,23 +90,20 @@ p {
 }
 .workbench-header {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 16px;
-  border-bottom: 1px solid #dbe3e7;
-  padding-bottom: 24px;
-  margin-bottom: 36px;
+  justify-content: space-between;
+  gap: 12px;
+  background: white;
+  box-shadow: 0 0 0 100vmax white;
+  clip-path: inset(0 -100vmax);
+  min-height: 76px;
+  margin-bottom: 32px;
 }
 .brand {
-  font-size: 25px;
-  font-weight: 700;
-  color: #174c43;
+  display: flex;
 }
-.brand span {
-  font-size: 12px;
-  font-weight: 400;
-  color: #687986;
-  margin-left: 8px;
+.brand:hover {
+  text-decoration: none;
 }
 .account,
 .actions,
@@ -184,7 +220,7 @@ audio {
 }
 @media (max-width: 600px) {
   main {
-    padding: 20px 16px 48px;
+    padding: 0 16px 48px;
   }
   .brand span {
     display: none;
@@ -193,6 +229,7 @@ audio {
     font-size: 12px;
   }
   .workbench-header {
+    min-height: 64px;
     margin-bottom: 24px;
   }
   .page-heading {

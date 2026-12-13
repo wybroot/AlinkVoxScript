@@ -186,6 +186,7 @@ async def change_version(
     action: Action,
     *,
     no: int | None = None,
+    base_version: int | None = None,
     batch: Batch | None = None,
     speaker: tuple[UUID, SpeakerPatch] | None = None,
 ) -> int:
@@ -194,10 +195,12 @@ async def change_version(
     locked = await is_locked(db, t)
     if locked and action != "unlock":
         raise AppError(ErrorCode.VERSION_LOCKED, "当前版本已锁定")
-    expected = batch.base_version if batch else no
-    if (
-        action != "restore" and expected is not None and expected != t.current_version
-    ) or (action == "unlock" and not locked):
+    expected = batch.base_version if batch else base_version
+    if action in ("lock", "unlock"):
+        expected = no
+    if (expected is not None and expected != t.current_version) or (
+        action == "unlock" and not locked
+    ):
         raise AppError(
             ErrorCode.VERSION_CONFLICT,
             "当前版本已变化",

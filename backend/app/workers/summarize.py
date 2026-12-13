@@ -29,6 +29,7 @@ async def summarize(ctx: JobContext) -> None:
             raise FatalJobError("NOT_FOUND")
         await authorize(db, row)
         prompt = await render(db, t, row.template_snapshot)
+        source_version = t.current_version
         structured = row.output_mode == "structured"
     await ctx.checkpoint(20)
     engine = build_engine(config.provider, config.config)
@@ -46,6 +47,7 @@ async def summarize(ctx: JobContext) -> None:
         await authorize(db, row)
         row.content_md = data["summary_md"] if data else result.content
         row.structured = data
+        row.source_version = source_version
         row.tokens_in = result.prompt_tokens
         row.tokens_out = result.completion_tokens
         row.model = result.model

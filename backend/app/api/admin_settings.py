@@ -1,3 +1,4 @@
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -13,7 +14,7 @@ from app.core.errors import AppError, ErrorCode
 from app.models import File, FileReference, SystemSetting, Transcript
 from app.services.audit import record
 from app.services.engines import decrypt, encrypt
-from app.services.live.network import SETTING, Source
+from app.services.live.network import SETTING, Source, frames, issue
 
 router = APIRouter(prefix="/api/admin/settings", tags=["admin-settings"])
 RETENTION = {
@@ -119,6 +120,31 @@ async def audio_source(admin: Admin, service: Service) -> dict[str, object]:
         "protocol": source.url.split(":")[0].lower(),
         "channel": source.channel,
     }
+
+
+@router.post("/audio-source/test")
+async def test_source(admin: Admin, service: Service) -> dict[str, object]:
+    row = await service.db.get(SystemSetting, SETTING)
+    if not row:
+        raise AppError(ErrorCode.CONFIG_CONFLICT, "未配置网络音频源")
+    source = Source.model_validate(decrypt(service.settings, row.value))
+    record(
+        service.db,
+        "admin.audio_source.test",
+        actor=admin.id,
+        target_type="settings",
+        ip=service.ip,
+        agent=service.agent,
+    )
+    await service.db.commit()
+    try:
+        async with aclosing(frames(source)) as audio:
+            chunk = await anext(audio)
+            if len(chunk) < 3200:
+                return {"ok": False, "issue": "no_audio"}
+    except (StopAsyncIteration, OSError) as exc:
+        return {"ok": False, "issue": issue(exc, False)}
+    return {"ok": True, "silent": not any(chunk)}
 
 
 @router.put("/audio-source")

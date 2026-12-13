@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError, ErrorCode
 from app.models import Job, LiveSession, Summary, Transcript
+from app.services.audit import record
 from app.services.transcript_access import permitted
 
 
@@ -155,6 +156,20 @@ class Jobs:
         job.finished_at = None if status == "queued" else datetime.now(UTC)
         if status == "done":
             job.progress = 100
+        elif status == "failed":
+            log = record(
+                self.db,
+                "job.failed",
+                actor=job.requested_by,
+                target_type="job",
+                target=job.id,
+            )
+            log.detail = {
+                "type": job.type,
+                "error": error
+                if error in ErrorCode.__members__
+                else ErrorCode.INTERNAL_ERROR.value,
+            }
         elif status == "queued":
             job.progress = 0
         if job.type == "transcribe" and status in {"queued", "done", "failed"}:

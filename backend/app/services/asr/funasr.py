@@ -80,7 +80,7 @@ class FunASREngine:
                 asyncio.timeout(15),
                 connect(
                     self.config.base_url,
-                subprotocols=[Subprotocol("binary")],
+                    subprotocols=[Subprotocol("binary")],
                     proxy=None,
                     open_timeout=4,
                     close_timeout=1,

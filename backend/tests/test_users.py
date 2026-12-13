@@ -16,6 +16,7 @@ from app.cli import main, read_password
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
 from app.core.security import verify_password
+from app.dev_admin import bootstrap
 from app.models import User
 from app.services.auth import authenticate_user
 from app.services.users import SeedAdminResult, seed_admin, validate_user_identity
@@ -35,6 +36,32 @@ async def users_db(
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_dev_bootstrap(users_db, isolated_database, tmp_path):
+    settings = get_settings().model_copy(
+        update={
+            "database_url": SecretStr(isolated_database),
+            "storage_dir": tmp_path,
+            "app_env": "dev",
+        }
+    )
+    path = tmp_path / "admin.password"
+    with pytest.raises(RuntimeError):
+        await bootstrap(settings.model_copy(update={"app_env": "prod"}))
+    assert not path.exists()
+    assert await bootstrap(settings)
+    password = path.read_text().strip()
+    assert path.stat().st_mode & 0o777 == 0o600
+    async with users_db.begin() as db:
+        admin = await authenticate_user(db, "admin", password)
+        assert admin.must_change_password and admin.role == "admin"
+        admin.must_change_password = False
+    assert not await bootstrap(settings)
+    assert path.read_text().strip() == password
+    async with users_db.begin() as db:
+        assert not (await authenticate_user(db, "admin", password)).must_change_password
 
 
 @pytest.mark.integration

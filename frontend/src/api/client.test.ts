@@ -27,6 +27,45 @@ function state(): AuthState {
   }
 }
 describe('API 身份拦截器', () => {
+  it('续期遇到网络错误保留会话，不把改密时的原密码错误当作过期', async () => {
+    const tokens = new MockAdapter(axios)
+    tokens.onPost('/auth/refresh').networkError()
+    const auth = state(),
+      expired = vi.fn(),
+      api = createApi(auth, expired)
+    const requests = new MockAdapter(api)
+    requests.onGet('/data').reply(401)
+    requests
+      .onPost('/auth/change-password')
+      .reply(401, { code: 'AUTH_INVALID_CREDENTIALS' })
+    await expect(api.get('/data')).rejects.toBeDefined()
+    await expect(api.post('/auth/change-password')).rejects.toBeDefined()
+    expect(tokens.history.post).toHaveLength(1)
+    expect(expired).not.toHaveBeenCalled()
+    expect(auth.session).toEqual(initial)
+    tokens.restore()
+  })
+  it('旧会话的续期失败不注销新账号或重放旧写请求', async () => {
+    const tokens = new MockAdapter(axios)
+    const auth = state(),
+      expired = vi.fn(),
+      api = createApi(auth, expired)
+    const requests = new MockAdapter(api)
+    requests.onPut('/data').reply(401)
+    tokens.onPost('/auth/refresh').reply(() => {
+      auth.setSession({
+        ...initial,
+        refresh_token: 'switched',
+        user: { ...initial.user, id: 'other' },
+      })
+      return [401, {}]
+    })
+    await expect(api.put('/data')).rejects.toBeDefined()
+    expect(requests.history.put).toHaveLength(1)
+    expect(auth.session?.user.id).toBe('other')
+    expect(expired).not.toHaveBeenCalled()
+    tokens.restore()
+  })
   it('并发 401 仅刷新一次并重试原请求', async () => {
     const auth = state()
     const expired = vi.fn()

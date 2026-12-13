@@ -6,7 +6,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useApi } from '../api'
 import { errorMessage } from '../api/errors'
-const props = defineProps<{ id: string }>()
+const props = defineProps<{ id: string; version: number }>()
 interface Result {
   id: string
   content_md: string | null
@@ -22,6 +22,7 @@ interface Result {
   created_at: string
   status: string
   template_id: string | null
+  source_version: number | null
 }
 const api = useApi(),
   path = '/transcripts/' + props.id + '/summaries'
@@ -30,9 +31,15 @@ const templates = ref<{ name: string; id: string }[]>([]),
 const template = ref(''),
   selected = ref(''),
   error = ref(''),
+  queryError = ref(''),
+  templateError = ref(''),
+  loading = ref(true),
   busy = ref(false),
   copied = ref(false)
 const current = computed(() => items.value.find((x) => x.id === selected.value))
+const pending = computed(() =>
+  items.value.some((i) => ['running', 'queued'].includes(i.status)),
+)
 const html = computed(() =>
   DOMPurify.sanitize(
     marked.parse(current.value?.content_md || '', { async: false }),
@@ -68,40 +75,50 @@ let timer = 0,
   active = true
 async function refresh() {
   clearTimeout(timer)
+  loading.value = true
+  queryError.value = ''
   try {
     const { data } = await api.get<Result[]>(path)
     if (!active) return
     items.value = data
     if (!current.value) selected.value = data[0]?.id || ''
-    if (data.some((i) => ['running', 'queued'].includes(i.status)))
-      timer = window.setTimeout(refresh, 1500)
+    if (pending.value) timer = window.setTimeout(refresh, 1500)
   } catch (e) {
-    error.value = errorMessage(e)
+    queryError.value = errorMessage(e)
+  } finally {
+    loading.value = false
   }
 }
-onMounted(async () => {
+async function loadTemplates() {
+  templateError.value = ''
   try {
     templates.value = (await api.get('/summary-templates')).data
     template.value = templates.value[0]?.id || ''
-    await refresh()
   } catch (e) {
-    error.value = errorMessage(e)
+    templateError.value = errorMessage(e)
   }
+}
+onMounted(() => {
+  void loadTemplates()
+  void refresh()
 })
 onBeforeUnmount(() => {
   active = false
   clearTimeout(timer)
 })
 async function generate() {
+  if (busy.value || loading.value || pending.value || queryError.value) return
   busy.value = true
   error.value = ''
   copied.value = false
   try {
     await api.post(path, { template_id: template.value })
+    if (!active) return
     selected.value = ''
     await refresh()
   } catch (e) {
     error.value = errorMessage(e)
+    if (active) await refresh()
   } finally {
     busy.value = false
   }
@@ -126,15 +143,21 @@ async function copy() {
       />
       <NButton
         type="primary"
-        :disabled="
-          !template || ['running', 'queued'].includes(items[0]?.status)
-        "
+        :disabled="!template || loading || pending || !!queryError"
         :loading="busy"
         @click="generate"
         ><template #icon><Sparkles :size="16" /></template>生成摘要</NButton
       >
     </div>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
+    <p v-if="templateError" role="alert" class="error">
+      模板加载失败。{{ templateError }}
+      <NButton size="small" @click="loadTemplates">重新加载模板</NButton>
+    </p>
+    <p v-if="queryError" role="alert" class="error">
+      摘要状态未更新。{{ queryError }}
+      <NButton size="small" @click="refresh">重试查询</NButton>
+    </p>
     <NSelect
       v-if="items.length > 1"
       v-model:value="selected"
@@ -150,12 +173,24 @@ async function copy() {
       "
       @update:value="copied = false"
     />
-    <p v-if="!current" class="muted">暂无摘要</p>
+    <p v-if="!current" class="muted">
+      {{ loading ? '正在加载摘要…' : queryError ? '' : '暂无摘要' }}
+    </p>
     <p v-else-if="current.status === 'failed'" role="alert" class="error">
       摘要生成失败，请检查摘要引擎后重试。
     </p>
-    <p v-else-if="current.status !== 'done'" role="status">正在生成摘要…</p>
+    <template v-else-if="current.status !== 'done'">
+      <p v-if="!queryError" role="status">
+        {{ current.status === 'queued' ? '摘要排队中…' : '正在生成摘要…' }}
+      </p>
+    </template>
     <template v-else>
+      <p v-if="current.source_version == null" class="muted">来源版本未知</p>
+      <p v-else-if="current.source_version !== version" role="status">
+        摘要基于版本 {{ current.source_version }}，当前稿件为版本
+        {{ version }}。
+      </p>
+      <p v-else class="muted">基于稿件版本 {{ version }}</p>
       <div class="tools muted">
         <span
           >{{ current.model }} · 输入 {{ current.tokens_in ?? '—' }} / 输出

@@ -20,7 +20,15 @@ const name = ref(''),
 async function reload() {
   tags.value = (await api.get('/tags')).data
 }
-onMounted(() => reload().catch((e) => (error.value = errorMessage(e))))
+onMounted(async () => {
+  try {
+    await reload()
+    if (props.selected && !tags.value.some((t) => t.id === props.selected))
+      emit('filter', '')
+  } catch (e) {
+    error.value = errorMessage(e)
+  }
+})
 function edit(tag?: Tag) {
   editing.value = tag?.id || ''
   name.value = tag?.name || ''
@@ -198,6 +206,12 @@ section {
 .bar {
   justify-content: space-between;
   margin-top: 12px;
+}
+@media (max-width: 720px) {
+  section {
+    margin-top: 0;
+    border-top: 0;
+  }
 }
 .pick,
 .tag {

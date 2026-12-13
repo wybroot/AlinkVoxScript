@@ -8,7 +8,14 @@ export interface Caption {
   end_ms: number
   revised?: boolean
 }
+export const streamIssues = {
+  timeout: '15 秒未收到完整音频帧，请检查设备和网络。',
+  unavailable: '服务器无法启动音频采集，请检查 FFmpeg。',
+  no_audio: '未收到可解码的音频，请检查流地址、凭据和音轨。',
+  disconnected: '音频传输已中断。',
+}
 export interface LiveInfo {
+  stream_issue?: keyof typeof streamIssues | null
   id: string
   title: string
   host_id: string
@@ -19,6 +26,7 @@ export interface LiveInfo {
   source_type?: 'browser' | 'agent' | 'stream' | null
   stream_status?: 'connecting' | 'receiving' | 'reconnecting' | null
   received_ms?: number | null
+  capture_connected?: boolean | null
 }
 export interface LiveEvent extends Caption {
   type: string
@@ -49,10 +57,16 @@ export const useLiveStore = defineStore('live', {
           this.partial = ''
         } else {
           const existing = this.rows.find((r) => r.seq === row.seq)
+          if (!existing) {
+            // A live final can overtake an HTTP backlog page.
+            const index = this.rows.findIndex((r) => r.seq > row.seq)
+            if (index > 0 || (index === 0 && this.rows.length < 500))
+              this.rows.splice(index, 0, row)
+            continue
+          }
           if (
-            existing &&
-            (row.end_ms > existing.end_ms ||
-              (row.end_ms === existing.end_ms && row.revised))
+            row.end_ms > existing.end_ms ||
+            (row.end_ms === existing.end_ms && row.revised && !existing.revised)
           ) {
             if (row.seq === this.last) this.partial = ''
             Object.assign(existing, row)
@@ -85,20 +99,23 @@ export const useLiveStore = defineStore('live', {
         this.partial = ''
       }
     },
-    async sync(api: AxiosInstance) {
+    async sync(api: AxiosInstance, since?: number) {
       const id = this.active
-      let cursor = Math.max(this.last - 2, 0)
-      while (id && this.active === id) {
+      const rows = this.rows
+      let cursor = since ?? Math.max(this.last - 2, 0)
+      while (id && this.active === id && rows === this.rows) {
         const { data } = await api.get<{
           segments: Caption[]
           has_more: boolean
         }>('/live-sessions/' + id + '/segments', {
           params: { since_seq: cursor, limit: 500 },
         })
-        if (id !== this.active) return
+        if (id !== this.active || rows !== this.rows) return
         this.merge(data.segments)
         if (!data.has_more || !data.segments.length) return
-        cursor = data.segments[data.segments.length - 1].seq
+        const next = data.segments[data.segments.length - 1].seq
+        if (next <= cursor) return
+        cursor = next
       }
     },
   },

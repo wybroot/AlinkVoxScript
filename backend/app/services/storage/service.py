@@ -114,6 +114,24 @@ class StorageService:
             "warning": percent >= 80,
         }
 
+    async def upload_limits(self, owner: UUID) -> dict[str, int]:
+        ready, pending = (
+            await self.db.execute(
+                select(
+                    func.sum(File.size_bytes).filter(File.status == "ready"),
+                    func.sum(File.size_bytes).filter(
+                        File.status == "pending", File.expires_at > datetime.now(UTC)
+                    ),
+                ).where(File.owner_id == owner)
+            )
+        ).one()
+        return {
+            "used_bytes": int(ready or 0),
+            "reserved_bytes": int(pending or 0),
+            "quota_bytes": int(float(await self.policy("storage_quota_gb")) * 1024**3),
+            "max_file_bytes": int(await self.policy("max_upload_mb")) * 1024**2,
+        }
+
     async def ensure_quota(
         self, owner: UUID, extra: int, *, reservations: bool = True
     ) -> None:
@@ -205,6 +223,23 @@ class StorageService:
         ):
             raise AppError(ErrorCode.UPLOAD_INCOMPLETE, "上传已结束或超时")
         return record
+
+    async def cancel_upload(self, owner: UUID, upload_id: UUID) -> None:
+        await self.lock_owner(owner)
+        record = await self.db.get(File, upload_id, populate_existing=True)
+        if (
+            record is None
+            or record.owner_id != owner
+            or record.kind != "upload_original"
+        ):
+            raise AppError(ErrorCode.UPLOAD_NOT_FOUND, "上传不存在")
+        if record.status == "deleted" and "/incoming." in record.object_key:
+            return
+        if record.status != "pending" or "/incoming." not in record.object_key:
+            raise AppError(ErrorCode.UPLOAD_INCOMPLETE, "上传已完成，不能取消")
+        # Keep the cleanup deadline: issued PUTs remain usable until expiry.
+        record.status = "deleted"
+        record.deleted_at = record.updated_at = datetime.now(UTC)
 
     async def proxy_upload(
         self, owner: UUID, upload_id: UUID, stream: AsyncIterator[bytes]

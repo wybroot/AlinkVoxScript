@@ -31,6 +31,20 @@ class InitUpload(BaseModel):
     )
 
 
+@router.get("/limits")
+async def limits(user: CurrentUser, storage: Storage) -> dict[str, int]:
+    return await storage.upload_limits(user.id)
+
+
+@router.delete("/{upload_id}", status_code=204)
+async def cancel(
+    upload_id: UUID, user: CurrentUser, storage: Storage, service: Service
+) -> Response:
+    await storage.cancel_upload(user.id, upload_id)
+    await service.db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/init")
 async def init_upload(
     body: InitUpload, user: CurrentUser, storage: Storage, service: Service

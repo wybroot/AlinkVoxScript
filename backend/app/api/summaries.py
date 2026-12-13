@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.api.auth import CurrentUser, Service
 from app.core.errors import AppError, ErrorCode
-from app.models import Summary, SystemSetting
+from app.models import Job, Summary, SystemSetting
 from app.services.audit import record
 from app.services.dispatch import try_publish
 from app.services.summary import MEETING, enqueue
@@ -79,6 +79,7 @@ class Info(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     template_id: UUID | None
+    source_version: int | None
     status: str
     model: str | None
     content_md: str | None
@@ -93,9 +94,25 @@ class Info(BaseModel):
 async def generate(
     tid: UUID, body: Generate, user: CurrentUser, service: Service, request: Request
 ) -> dict[str, UUID]:
-    t, _ = await permitted(service.db, tid, user.id)
+    t, _ = await permitted(service.db, tid, user.id, write=True)
     if t.status != "done":
         raise AppError(ErrorCode.TRANSCRIPT_PROCESSING, "转写未完成")
+    # A lost 202 response must not enqueue another paid request on retry.
+    pending = await service.db.scalar(
+        select(Job.id)
+        .join(Summary, Summary.id == Job.ref_id)
+        .where(
+            Job.type == "summarize",
+            Job.requested_by == user.id,
+            Job.status.in_(["queued", "running"]),
+            Summary.transcript_id == tid,
+            Summary.template_id == body.template_id,
+        )
+        .order_by(Summary.created_at.desc())
+        .limit(1)
+    )
+    if pending:
+        return {"job_id": pending}
     job = await enqueue(service.db, service.settings, tid, user.id, body.template_id)
     await service.db.commit()
     await try_publish(job.id, request.app.state.publish_summary)

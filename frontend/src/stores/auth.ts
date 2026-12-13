@@ -15,16 +15,19 @@ export interface AuthSession {
 }
 export const useAuthStore = defineStore('auth', () => {
   const session = ref<AuthSession | null>(null)
-  function restore() {
+  function storedSession() {
     try {
       const saved = JSON.parse(
         localStorage.getItem('auth') || 'null',
       ) as AuthSession | null
-      if (saved?.access_token && saved.refresh_token && saved.user)
-        session.value = saved
+      if (saved?.access_token && saved.refresh_token && saved.user) return saved
     } catch {
       localStorage.removeItem('auth')
     }
+    return null
+  }
+  function restore() {
+    session.value = storedSession()
   }
   function setSession(value: AuthSession) {
     session.value = value
@@ -34,5 +37,5 @@ export const useAuthStore = defineStore('auth', () => {
     session.value = null
     localStorage.removeItem('auth')
   }
-  return { session, restore, setSession, clear }
+  return { session, restore, storedSession, setSession, clear }
 })

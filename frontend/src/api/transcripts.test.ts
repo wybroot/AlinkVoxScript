@@ -80,6 +80,30 @@ describe('上传校验与两段式链路', () => {
       mock.restore()
     },
   )
+  it('初始化期间取消仍释放预留，不发起传输', async () => {
+    const api = axios.create(),
+      mock = new MockAdapter(api),
+      controller = new AbortController()
+    mock.onPost('/uploads/init').reply(() => {
+      controller.abort()
+      return [
+        200,
+        { upload_id: 'u', url: '/api/uploads/u/content', headers: {} },
+      ]
+    })
+    mock.onDelete('/uploads/u').reply(204)
+    await expect(
+      uploadTranscript(
+        api,
+        new File(['x'], 'a.wav'),
+        { title: 'A', language: 'zh' },
+        vi.fn(),
+        controller.signal,
+      ),
+    ).rejects.toThrow()
+    expect(mock.history.put).toHaveLength(0)
+    expect(mock.history.delete.map((r) => r.url)).toEqual(['/uploads/u'])
+  })
   it('上传校验失败不会创建转写', async () => {
     const api = axios.create(),
       mock = new MockAdapter(api)
@@ -102,5 +126,6 @@ describe('上传校验与两段式链路', () => {
       ),
     ).rejects.toThrow()
     expect(mock.history.post.map((c) => c.url)).not.toContain('/transcripts')
+    expect(mock.history.delete.map((r) => r.url)).toEqual(['/uploads/u'])
   })
 })

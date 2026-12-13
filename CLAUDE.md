@@ -69,12 +69,12 @@
 # 一键启动 PostgreSQL、Redis、MinIO、私有桶初始化、API、worker 与前端
 # 首次运行自动构建开发镜像
 docker compose -f deploy/docker-compose.dev.yml up -d --build --wait
-# 数据表迁移（显式执行，便于检查与回退）
-docker compose -f deploy/docker-compose.dev.yml exec api alembic upgrade head
+# db-init 自动迁移，用户表为空时创建 admin。仅在可信终端查看初始密码。
+docker compose -f deploy/docker-compose.dev.yml exec -T api cat /data/admin.password
 curl http://localhost:8000/healthz
 ```
 
-打开 http://localhost:5180，未登录会跳到登录页。管理员可通过 CLI 初始化账号与默认识别引擎（见 backend/README.md）；登录后完成首登改密，即可上传、查看出稿与点击段落回放。先准备离线模型；没有有效默认引擎会返回 503。API 文档：http://localhost:8000/docs。
+打开 http://localhost:5180，使用 admin 首登改密。重复启动不覆盖已有账号。准备离线模型并初始化默认识别引擎（见 backend/README.md）；没有有效默认引擎会返回 503。API 文档：http://localhost:8000/docs。
 
 ```bash
 # 后端检查（容器 Python 3.11）

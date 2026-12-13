@@ -58,6 +58,8 @@ class LiveInfo(BaseModel):
     transcript_id: UUID | None
     source_type: str | None
     stream_status: str | None = None
+    stream_issue: str | None = None
+    capture_connected: bool | None = None
     received_ms: int | None = None
     started_at: datetime | None
     ended_at: datetime | None
@@ -130,13 +132,20 @@ async def create(body: CreateLive, user: CurrentUser, live: Live) -> LiveInfo:
 
 @router.post("/{sid}/start")
 async def start(
-    sid: UUID, user: CurrentUser, live: Live, response: Response, request: Request
+    sid: UUID,
+    user: CurrentUser,
+    live: Live,
+    response: Response,
+    request: Request,
+    source_type: Literal["browser", "agent"] | None = None,
 ) -> CaptureToken:
     manager = request.app.state.capture_manager
     if manager is None:
         raise AppError(ErrorCode.LIVE_BACKEND_UNAVAILABLE, "实时服务正在恢复")
     manager.require_ready()
-    _, token = await live.start(sid, user.id)
+    item, token = await live.start(sid, user.id)
+    if source_type:
+        item.source_type = source_type
     await live.db.commit()
     response.headers["Cache-Control"] = "no-store"
     return CaptureToken(capture_token=token, ws_url=f"/ws/capture/{sid}")
@@ -191,9 +200,14 @@ async def stop(sid: UUID, user: CurrentUser, live: Live, request: Request) -> St
 
 @router.post("/{sid}/rotate-capture-token")
 async def rotate(
-    sid: UUID, user: CurrentUser, live: Live, response: Response, request: Request
+    sid: UUID,
+    user: CurrentUser,
+    live: Live,
+    response: Response,
+    request: Request,
+    source_type: Literal["browser", "agent"] | None = None,
 ) -> CaptureToken:
-    token = await live.rotate(sid, user.id)
+    token = await live.rotate(sid, user.id, source_type)
     await live.db.commit()
     if request.app.state.capture_manager is not None:
         await request.app.state.capture_manager.invalidate(sid)
@@ -208,7 +222,12 @@ async def detail(
     result = LiveInfo.model_validate(await get_session(live.db, sid))
     manager = request.app.state.capture_manager
     if result.host_id == user.id and manager and (state := manager.states.get(sid)):
+        if result.source_type in ("browser", "agent"):
+            result.capture_connected = (
+                state.connection is not None and not state.connection.revoked.is_set()
+            )
         result.stream_status = state.stream_status
+        result.stream_issue = state.stream_issue
         result.received_ms = state.pcm.received_samples * 1000 // SAMPLE_RATE
     return result
 

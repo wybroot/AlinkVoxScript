@@ -20,6 +20,42 @@ pytestmark = pytest.mark.integration
 CONFIG = "/api/admin/settings/audio-source"
 
 
+async def test_audio_source_probe(live_env, monkeypatch):
+    client, headers = live_env["client"], live_env["headers"]
+    url = CONFIG + "/test"
+    assert (await client.post(url, headers=headers)).status_code == 409
+    _, other = await login_other(live_env)
+    assert (await client.post(url, headers=other)).status_code == 403
+    await client.put(
+        CONFIG, headers=headers, json={"url": "rtsp://user:secret@localhost/a"}
+    )
+    closed = []
+
+    async def fake(source):
+        try:
+            if isinstance(response, Exception):
+                raise response
+            if response is not None:
+                yield response
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr("app.api.admin_settings.frames", fake)
+    for case, expected in [
+        (bytes(3200), {"ok": True, "silent": True}),
+        (b"x" * 3200, {"ok": True, "silent": False}),
+        (TimeoutError("secret"), {"ok": False, "issue": "timeout"}),
+        (OSError("secret"), {"ok": False, "issue": "unavailable"}),
+        (None, {"ok": False, "issue": "no_audio"}),
+        (bytes(6), {"ok": False, "issue": "no_audio"}),
+    ]:
+        response = case
+        result = await client.post(url, headers=headers)
+        assert result.json() == expected
+        assert closed.pop()
+    assert network.issue(StopAsyncIteration(), True) == "disconnected"
+
+
 @pytest.mark.parametrize("provider", ["funasr", "faster_whisper"])
 async def test_live_engine_choices_and_snapshot(live_env, provider):
     env = live_env

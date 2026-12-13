@@ -4,11 +4,12 @@ import { NButton, NModal, NSelect, NInput } from 'naive-ui'
 import { Speech, Check } from '@lucide/vue'
 import type { Detail } from '../api/transcripts'
 import { useApi } from '../api'
-import { errorMessage } from '../api/errors'
+import { errorMessage, staleTranscript } from '../api/errors'
 const props = defineProps<{ detail: Detail }>()
 const emit = defineEmits<{ refresh: [] }>()
 const api = useApi()
 const open = ref(false),
+  stale = ref(false),
   busy = ref(false),
   error = ref(''),
   id = ref(''),
@@ -45,18 +46,26 @@ async function save() {
     await api.patch(
       '/transcripts/' + props.detail.id + '/speakers/' + speaker.id,
       patch,
+      { params: { base_version: props.detail.current_version } },
     )
-    open.value = false
-    emit('refresh')
+    refresh()
   } catch (e) {
-    error.value = errorMessage(e)
+    stale.value = staleTranscript(e)
+    error.value = stale.value
+      ? '稿件或权限已变化，未保存说话人。请加载最新稿后重新核对。'
+      : errorMessage(e)
   } finally {
     busy.value = false
   }
 }
 function show() {
+  stale.value = false
   select(props.detail.speakers[0].id)
   open.value = true
+}
+function refresh() {
+  open.value = false
+  emit('refresh')
 }
 </script>
 <template>
@@ -73,7 +82,7 @@ function show() {
       <NSelect
         :value="id"
         :options="options"
-        :disabled="busy"
+        :disabled="busy || stale"
         @update:value="select"
       />
       <label
@@ -94,7 +103,8 @@ function show() {
         />{{ color }}</label
       >
       <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <NButton type="primary" attr-type="submit" :loading="busy"
+      <NButton v-if="stale" @click="refresh">加载最新稿</NButton>
+      <NButton v-else type="primary" attr-type="submit" :loading="busy"
         ><template #icon><Check :size="16" /></template>保存说话人</NButton
       >
     </form>

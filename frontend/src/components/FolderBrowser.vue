@@ -59,7 +59,14 @@ const options = computed(() =>
 async function reload() {
   tree.value = (await api.get('/folders')).data
 }
-onMounted(() => reload().catch((e) => (error.value = errorMessage(e))))
+onMounted(async () => {
+  try {
+    await reload()
+    if (props.selected && !current.value) emit('filter', '')
+  } catch (e) {
+    error.value = errorMessage(e)
+  }
+})
 function show(mode: typeof action.value, record?: Transcript) {
   action.value = mode
   error.value = ''
@@ -89,10 +96,14 @@ async function submit() {
       await api.delete(folder)
       next = current.value?.parent || ''
     }
-    if (action.value === 'move')
+    if (action.value === 'move') {
       await api.patch('/transcripts/' + item.value!.id, {
         folder_id: target.value || null,
       })
+      dialog.value = false
+      emit('filter', next)
+      return
+    }
     dialog.value = false
     await reload()
     emit('filter', next)
@@ -168,6 +179,9 @@ async function submit() {
     :mask-closable="!busy"
   >
     <form @submit.prevent="submit">
+      <p v-if="action === 'move'" style="overflow-wrap: anywhere">
+        {{ item?.title }}
+      </p>
       <p v-if="action === 'delete'">确认删除「{{ name }}」？</p>
       <template v-else>
         <label v-if="action !== 'move'"
@@ -188,6 +202,7 @@ async function submit() {
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <NButton
         attr-type="submit"
+        :disabled="action === 'move' && target === (item?.folder_id || '')"
         :type="action === 'delete' ? 'error' : 'primary'"
         :loading="busy"
         ><template v-if="action === 'move'" #icon

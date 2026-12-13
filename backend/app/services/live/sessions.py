@@ -224,10 +224,16 @@ class LiveSessions:
         await cache_state(self.redis, item)
         return item, job
 
-    async def rotate(self, sid: UUID, host: UUID) -> str:
+    async def rotate(
+        self, sid: UUID, host: UUID, source_type: str | None = None
+    ) -> str:
         item = await get_session(self.db, sid, host=host, lock=True)
         if item.status != "live" or item.source_type == "stream":
             raise AppError(ErrorCode.SESSION_STATE_INVALID, "当前会话不能轮换令牌")
+        if source_type and item.source_type not in (None, source_type):
+            raise AppError(ErrorCode.SESSION_STATE_INVALID, "采集来源不匹配")
+        if source_type:
+            item.source_type = source_type
         token = secrets.token_urlsafe(32)
         item.capture_token_hash, item.updated_at = digest(token), datetime.now(UTC)
         self.audit("live.capture_token_rotated", item)

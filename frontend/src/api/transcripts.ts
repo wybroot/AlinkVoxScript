@@ -12,6 +12,7 @@ export interface Tag {
   color: string
 }
 export interface Transcript {
+  match_seq?: number | null
   active_session_id?: string | null
   tags: Tag[]
   folder_id: string | null
@@ -32,6 +33,7 @@ export interface Job {
   error: string | null
 }
 export interface Detail extends Transcript {
+  can_retry: boolean
   audio_saved: boolean
   current_version: number
   locked: boolean
@@ -80,7 +82,7 @@ export async function hashFile(
   return hash.digest('hex')
 }
 export function mediaUrl(url: string) {
-  if (import.meta.env.DEV)
+  if (import.meta.env.DEV || import.meta.env.VITE_LAN_HTTPS_PORT)
     return url.replace(/^http:\/\/localhost:\d+(?=\/voxnote\/)/, '')
   return url
 }
@@ -107,46 +109,56 @@ export async function uploadTranscript(
     url: string
     method: 'PUT'
     headers: Record<string, string>
-  }>(
-    '/uploads/init',
-    {
-      filename: file.name,
-      size_bytes: file.size,
-      sha256,
-      content_type: file.type || 'application/octet-stream',
-    },
-    { signal },
-  )
-  onProgress({ stage: 'uploading', percent: 0 })
-  const options = {
-    headers: receipt.headers,
-    signal,
-    timeout: 0,
-    onUploadProgress: (event: { loaded: number; total?: number }) =>
-      onProgress({
-        stage: 'uploading',
-        percent: Math.min(
-          100,
-          Math.round((event.loaded * 100) / (event.total || file.size)),
-        ),
-      }),
+  }>('/uploads/init', {
+    filename: file.name,
+    size_bytes: file.size,
+    sha256,
+    content_type: file.type || 'application/octet-stream',
+  })
+  // Keep the init response even on cancellation: it identifies the reservation.
+  let completed: { file_id: string }
+  try {
+    signal.throwIfAborted()
+    onProgress({ stage: 'uploading', percent: 0 })
+    const options = {
+      headers: receipt.headers,
+      signal,
+      timeout: 0,
+      onUploadProgress: (event: { loaded: number; total?: number }) =>
+        onProgress({
+          stage: 'uploading',
+          percent: Math.min(
+            100,
+            Math.round((event.loaded * 100) / (event.total || file.size)),
+          ),
+        }),
+    }
+    const uploadPath = receipt.url.replace(
+      /^https?:\/\/[^/]+(?=\/api\/uploads\/)/,
+      '',
+    )
+    if (uploadPath === '/api/uploads/' + receipt.upload_id + '/content') {
+      await api.put(uploadPath.slice(4), file, options)
+    } else {
+      // Signed upload capabilities never receive our login token/interceptors.
+      await axios.create().put(mediaUrl(receipt.url), file, options)
+    }
+    signal.throwIfAborted()
+    onProgress({ stage: 'checking', percent: 100 })
+    completed = (
+      await api.post<{ file_id: string }>(
+        `/uploads/${receipt.upload_id}/complete`,
+        {},
+        { signal, timeout: 120000 },
+      )
+    ).data
+  } catch (cause) {
+    // A disconnected client can still rely on the reservation expiring.
+    await api
+      .delete('/uploads/' + receipt.upload_id, { timeout: 5000 })
+      .catch(() => undefined)
+    throw cause
   }
-  const uploadPath = receipt.url.replace(
-    /^https?:\/\/[^/]+(?=\/api\/uploads\/)/,
-    '',
-  )
-  if (uploadPath === '/api/uploads/' + receipt.upload_id + '/content') {
-    await api.put(uploadPath.slice(4), file, options)
-  } else {
-    // Signed upload capabilities never receive our login token/interceptors.
-    await axios.create().put(mediaUrl(receipt.url), file, options)
-  }
-  onProgress({ stage: 'checking', percent: 100 })
-  const { data: completed } = await api.post<{ file_id: string }>(
-    `/uploads/${receipt.upload_id}/complete`,
-    {},
-    { signal, timeout: 120000 },
-  )
   onProgress({ stage: 'creating', percent: 100 })
   const { data } = await api.post<{ transcript_id: string; job_id: string }>(
     '/transcripts',

@@ -97,6 +97,55 @@ async def live(env):
     return sid, token
 
 
+async def test_agent_handoff_and_source_protection(capture_env):
+    env = capture_env
+    sid = (await create(env))["id"]
+    client, headers = env["client"], env["headers"]
+    path = f"/api/live-sessions/{sid}"
+    result = await client.post(path + "/start?source_type=agent", headers=headers)
+    token = result.json()["capture_token"]
+    assert result.headers["cache-control"] == "no-store"
+    async with capture(env, sid, token) as ws:
+        await begin(ws, source="agent")
+        bad = await client.post(
+            path + "/rotate-capture-token?source_type=browser", headers=headers
+        )
+        assert bad.status_code == 409
+        await ws.send(bytes(3200))
+        await eventually(
+            lambda: env["manager"].states[UUID(sid)].pcm.received_samples == 1600
+        )
+        detail = await client.get(path, headers=headers)
+        assert (
+            detail.json()["capture_connected"] and detail.json()["received_ms"] == 100
+        )
+        assert detail.json()["source_type"] == "agent" and token not in detail.text
+        rotated = await client.post(
+            path + "/rotate-capture-token?source_type=agent", headers=headers
+        )
+        assert rotated.json()["capture_token"] != token
+        await closed(ws, 4001)
+
+
+async def test_browser_receipt_tracks_pcm_not_socket_uptime(capture_env):
+    env = capture_env
+    sid, token = await live(env)
+    async with capture(env, sid, token) as ws:
+        await begin(ws)
+        for count in (1, 2, 3):
+            await ws.send(b"\1\0" * 320)
+            await eventually(
+                lambda n=count: (
+                    env["manager"].states[UUID(sid)].pcm.received_samples == n * 320
+                )
+            )
+            detail = await env["client"].get(
+                f"/api/live-sessions/{sid}", headers=env["headers"]
+            )
+            assert detail.json()["capture_connected"]
+            assert detail.json()["received_ms"] == count * 20
+
+
 async def test_capture_subprotocol_authentication_and_single_connection(capture_env):
     env = capture_env
     sid, token = await live(env)

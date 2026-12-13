@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
@@ -29,7 +30,7 @@ from app.models import (
 from app.services.audit import record
 from app.services.dispatch import try_publish
 from app.services.transcript_access import Permission, permitted
-from app.services.transcripts import create_transcript
+from app.services.transcripts import create_transcript, original_available
 from app.services.versions import is_locked
 
 router = APIRouter(prefix="/api/transcripts", tags=["transcripts"])
@@ -72,6 +73,7 @@ async def create(
 
 
 class TranscriptInfo(BaseModel):
+    match_seq: int | None = None
     active_session_id: UUID | None = None
     tags: list[TagInfo] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
@@ -121,6 +123,7 @@ class JobInfo(BaseModel):
 
 
 class TranscriptDetail(TranscriptInfo):
+    can_retry: bool = False
     locked: bool
     speakers: list[SpeakerInfo]
     my_permission: Permission
@@ -140,6 +143,7 @@ class SegmentPage(BaseModel):
     total: int
     page: int
     page_size: int
+    next_start_ms: int | None
 
 
 Page = Annotated[int, Query(ge=1)]
@@ -176,6 +180,10 @@ async def with_tags(
         for tid, label in rows:
             items[tid].tags.append(TagInfo.model_validate(label, from_attributes=True))
     return list(items.values())
+
+
+def literal_pattern(q: str) -> str:
+    return "%" + q.replace("/", "//").replace("%", "/%").replace("_", "/_") + "%"
 
 
 @router.get("")
@@ -226,35 +234,61 @@ async def listing(
             query = query.where(Transcript.folder_id.in_(select(tree.c.id)))
         else:
             query = query.where(Transcript.folder_id == folder_id)
-    if q:
-        # Keep the indexed column bare for PostgreSQL's gin_trgm_ops.
-        pattern = "%" + q.replace("/", "//").replace("%", "/%").replace("_", "/_") + "%"
-        query = query.where(
-            or_(
-                Transcript.title.ilike(pattern, escape="/"),
-                exists(
-                    select(Segment.id).where(
-                        Segment.transcript_id == Transcript.id,
-                        Segment.text.ilike(pattern, escape="/"),
-                    )
-                ),
-            )
-        )
-    total = await service.db.scalar(select(func.count()).select_from(query.subquery()))
     column = {
         "created_at": Transcript.created_at,
         "updated_at": Transcript.updated_at,
         "duration": Transcript.duration_ms,
     }[sort]
-    records = (
-        await service.db.scalars(
-            query.order_by(column.desc(), Transcript.id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+    if q:
+        # Compute the first hit once per visible transcript, including title-only
+        # results via the outer join. Keep text bare for PostgreSQL gin_trgm_ops.
+        pattern = literal_pattern(q)
+        hits = (
+            select(Segment.transcript_id, func.min(Segment.seq).label("first_seq"))
+            .where(
+                Segment.transcript_id.in_(query.with_only_columns(Transcript.id)),
+                Segment.text.ilike(pattern, escape="/"),
+            )
+            .group_by(Segment.transcript_id)
+            .subquery()
         )
-    ).all()
+        query = query.outerjoin(hits, hits.c.transcript_id == Transcript.id).where(
+            or_(
+                Transcript.title.ilike(pattern, escape="/"),
+                hits.c.first_seq.is_not(None),
+            )
+        )
+        rows = (
+            await service.db.execute(
+                query.add_columns(hits.c.first_seq, func.count().over())
+                .order_by(column.desc(), Transcript.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+        total = rows[0][2] if rows else 0
+        if not rows and page > 1:
+            # A window count isn't returned for a page past the last match.
+            total = await service.db.scalar(
+                select(func.count()).select_from(query.subquery())
+            )
+        items = await with_tags(service, user.id, [row[0] for row in rows])
+        for item, row in zip(items, rows, strict=True):
+            item.match_seq = row[1]
+    else:
+        total = await service.db.scalar(
+            select(func.count()).select_from(query.subquery())
+        )
+        records = (
+            await service.db.scalars(
+                query.order_by(column.desc(), Transcript.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+        items = await with_tags(service, user.id, list(records))
     return TranscriptPage(
-        items=await with_tags(service, user.id, list(records)),
+        items=items,
         total=total or 0,
         page=page,
         page_size=page_size,
@@ -281,6 +315,12 @@ async def detail(
     )
     latest = await service.db.scalar(history(transcript_id).limit(1))
     return TranscriptDetail(
+        can_retry=permission == "owner"
+        and record.source_type == "upload"
+        and record.status == "failed"
+        and job is not None
+        and job.status in ("failed", "canceled")
+        and await original_available(service.db, record),
         latest_summary=SummaryInfo.model_validate(latest) if latest else None,
         **(await with_tags(service, user.id, [record]))[0].model_dump(),
         my_permission=permission,
@@ -341,6 +381,42 @@ async def remove(
     return Response(status_code=204)
 
 
+class SearchTerm(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    q: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+
+
+class Match(BaseModel):
+    seq: int
+    count: int
+
+
+@router.post("/{transcript_id}/matches")
+async def matches(
+    transcript_id: UUID, body: SearchTerm, user: CurrentUser, service: Service
+) -> list[Match]:
+    await permitted(service.db, transcript_id, user.id)
+    rows = await service.db.stream(
+        select(Segment.seq, Segment.text)
+        .where(
+            Segment.transcript_id == transcript_id,
+            Segment.text.ilike(literal_pattern(body.q), escape="/"),
+        )
+        .order_by(Segment.seq)
+        .execution_options(yield_per=100)
+    )
+    term = re.compile(re.escape(body.q), re.IGNORECASE)
+    result = []
+    try:
+        async for seq, text in rows:
+            count = sum(1 for _ in term.finditer(text))
+            if count:
+                result.append(Match(seq=seq, count=count))
+    finally:
+        await rows.close()
+    return result
+
+
 @router.get("/{transcript_id}/segments")
 async def segments(
     transcript_id: UUID,
@@ -348,17 +424,39 @@ async def segments(
     service: Service,
     page: Page = 1,
     page_size: PageSize = 100,
+    around_seq: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
+    around_ms: Annotated[int | None, Query(ge=0, le=2147483647)] = None,
 ) -> SegmentPage:
     await permitted(service.db, transcript_id, user.id)
     query = select(Segment).where(Segment.transcript_id == transcript_id)
     total = await service.db.scalar(select(func.count()).select_from(query.subquery()))
+    if around_seq is not None:
+        before = await service.db.scalar(
+            select(func.count())
+            .select_from(Segment)
+            .where(Segment.transcript_id == transcript_id, Segment.seq < around_seq)
+        )
+        page = 1 + min(before or 0, max(0, (total or 0) - 1)) // page_size
+    elif around_ms is not None:
+        # Starts are nondecreasing in seq order, including after manual edits.
+        started = await service.db.scalar(
+            select(func.count())
+            .select_from(Segment)
+            .where(
+                Segment.transcript_id == transcript_id, Segment.start_ms <= around_ms
+            )
+        )
+        page = 1 + max(0, (started or 0) - 1) // page_size
     records = (
         await service.db.scalars(
-            query.order_by(Segment.seq).offset((page - 1) * page_size).limit(page_size)
+            query.order_by(Segment.seq)
+            .offset((page - 1) * page_size)
+            .limit(page_size + 1)
         )
     ).all()
     return SegmentPage(
-        items=[SegmentInfo.model_validate(s) for s in records],
+        items=[SegmentInfo.model_validate(s) for s in records[:page_size]],
+        next_start_ms=records[page_size].start_ms if len(records) > page_size else None,
         total=total or 0,
         page=page,
         page_size=page_size,

@@ -28,6 +28,12 @@ const messages: Record<string, string> = {
   NOT_FOUND: '记录不存在或你没有访问权限。',
   VALIDATION_ERROR: '请检查填写内容是否符合要求。',
 }
+export function staleTranscript(error: unknown) {
+  return (
+    axios.isAxiosError(error) &&
+    [403, 404, 409, 423].includes(error.response?.status ?? 0)
+  )
+}
 export function errorMessage(error: unknown): string {
   if (
     axios.isAxiosError<{ detail?: { feature?: string } }>(error) &&

@@ -31,7 +31,13 @@ Compose 内 `S3_ENDPOINT=http://minio:9000`；`S3_PUBLIC_ENDPOINT=http://localho
 
 ## M1-1 初始管理员
 
-先执行数据库迁移，再从仓库根目录运行以下命令（保留交互终端，默认不回显密码）：
+开发版 Compose 启动时由 db-init 自动升级数据库；仅在用户表为空时创建 `admin` 并随机生成初始密码。用以下命令查看，首次登录必须改密。已有用户时不会创建或重置账号；改密后该文件不代表当前密码。
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml exec -T api cat /data/admin.password
+```
+
+如需手动创建其他管理员，先执行数据库迁移，再从仓库根目录运行以下命令（保留交互终端，默认不回显密码）：
 
 ```bash
 docker compose -f deploy/docker-compose.dev.yml exec api python -m app.cli seed-admin --username admin --display-name 管理员

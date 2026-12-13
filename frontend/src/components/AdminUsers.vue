@@ -11,6 +11,8 @@ type Account = {
   display_name: string
   role: string
   status: string
+  must_change_password?: boolean
+  last_login_at?: string | null
 }
 const api = useApi(),
   auth = useAuthStore(),
@@ -73,6 +75,8 @@ function reset(id: string) {
     secret.value = (
       await api.post(`${path}/${id}/reset-password`)
     ).data.initial_password
+    const changed = items.value.find((row) => row.id === id)
+    if (changed) changed.must_change_password = true
   })
 }
 </script>
@@ -106,6 +110,13 @@ function reset(id: string) {
         <strong>{{ u.display_name }}</strong><small
           >{{ u.username }} ·
           {{ u.role === 'admin' ? '管理员' : '普通用户' }}</small
+        >
+        <small
+          >{{
+            u.last_login_at
+              ? '上次登录 ' + new Date(u.last_login_at).toLocaleString()
+              : '尚未登录'
+          }}{{ u.must_change_password ? ' · 待改密' : '' }}</small
         >
       </div>
       <NTag

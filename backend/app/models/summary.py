@@ -30,6 +30,7 @@ class Summary(Identity, Timestamps, Base):
         ForeignKey("summary_templates.id", ondelete="SET NULL")
     )
     template_snapshot: Mapped[str] = mapped_column(Text)
+    source_version: Mapped[int | None]
     output_mode: Mapped[str] = mapped_column(String(16), server_default="md")
     status: Mapped[str] = mapped_column(String(16), server_default="queued")
     content_md: Mapped[str | None] = mapped_column(Text)

@@ -28,8 +28,12 @@ export function useLiveSocket(options: Options) {
     socket.send(data)
     return true
   }
-  function connect() {
+  function connect(retrying = false) {
     stop()
+    if (!retrying) {
+      attempt = 0
+      disconnectedAt = 0
+    }
     const version = epoch
     const url = new URL(options.url(), location.origin)
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -48,7 +52,7 @@ export function useLiveSocket(options: Options) {
           retry(1006)
           return
         }
-        if (version === epoch) connect()
+        if (version === epoch) connect(true)
       }, delay)
     }
     try {

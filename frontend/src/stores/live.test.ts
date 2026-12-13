@@ -30,6 +30,39 @@ const row = (seq: number) => ({
   start_ms: seq * 10,
   end_ms: seq * 10 + 10,
 })
+it('实时段先到，补拉仍按序补洞，不重复也不覆盖修订', async () => {
+  setActivePinia(createPinia())
+  const store = useLiveStore()
+  store.open('meeting')
+  store.merge([row(1)])
+  const api = {
+    get: vi.fn().mockResolvedValue({
+      data: { segments: [row(1), row(2), row(3), row(4)], has_more: false },
+    }),
+  } as unknown as AxiosInstance
+  const request = store.sync(api)
+  store.receive({ ...row(4), type: 'seg_final' } as LiveEvent)
+  store.receive({ ...row(4), type: 'seg_revise', text: '修订' } as LiveEvent)
+  await request
+  expect(store.rows.map((r) => r.text)).toEqual(['1', '2', '3', '修订'])
+  expect(store.last).toBe(4)
+})
+it('相同会话重新进入不接收前次请求，分页游标停滞会中止', async () => {
+  setActivePinia(createPinia())
+  const store = useLiveStore()
+  store.open('a')
+  const get = vi
+    .fn()
+    .mockResolvedValue({ data: { segments: [row(1)], has_more: true } })
+  const api = { get } as unknown as AxiosInstance
+  const request = store.sync(api)
+  store.open('a')
+  await request
+  expect(store.rows).toEqual([])
+  await store.sync(api)
+  expect(get).toHaveBeenCalledTimes(3)
+  expect(store.rows).toHaveLength(1)
+})
 it('确认稿去重，回填按序列替换，结束清除临时稿', () => {
   setActivePinia(createPinia())
   const store = useLiveStore()

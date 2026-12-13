@@ -4,7 +4,7 @@ import { NButton, NModal, NPopconfirm } from 'naive-ui'
 import { History, Lock, LockOpen } from '@lucide/vue'
 import type { Detail } from '../api/transcripts'
 import { useApi } from '../api'
-import { errorMessage } from '../api/errors'
+import { errorMessage, staleTranscript } from '../api/errors'
 import { formatTime } from '../lib/player'
 interface Version {
   version_no: number
@@ -26,6 +26,7 @@ const api = useApi(),
   path = '/transcripts/' + props.detail.id + '/versions'
 const editable = computed(() => props.detail.my_permission !== 'view')
 const open = ref(false),
+  stale = ref(false),
   busy = ref(false),
   error = ref(''),
   versions = ref<Version[]>([]),
@@ -43,6 +44,7 @@ async function preview(no: number) {
   }
 }
 async function show() {
+  stale.value = false
   open.value = true
   busy.value = true
   error.value = ''
@@ -67,14 +69,27 @@ async function change(action: 'restore' | 'lock' | 'unlock' | 'snapshot') {
   try {
     await api.post(
       action === 'snapshot' ? path : path + '/' + no + '/' + action,
+      undefined,
+      {
+        params:
+          action === 'snapshot' || action === 'restore'
+            ? { base_version: props.detail.current_version }
+            : undefined,
+      },
     )
-    open.value = false
-    emit('refresh')
+    refresh()
   } catch (e) {
-    error.value = errorMessage(e)
+    stale.value = staleTranscript(e)
+    error.value = stale.value
+      ? '稿件或权限已变化，本次操作未执行。请加载最新稿后重新核对。'
+      : errorMessage(e)
   } finally {
     busy.value = false
   }
+}
+function refresh() {
+  open.value = false
+  emit('refresh')
 }
 </script>
 <template>
@@ -92,7 +107,8 @@ async function change(action: 'restore' | 'lock' | 'unlock' | 'snapshot') {
         >当前版本 {{ detail.current_version
         }}{{ detail.locked ? ' · 已锁定' : '' }}</strong
       >
-      <template v-if="editable">
+      <NButton v-if="stale" size="small" @click="refresh">加载最新稿</NButton>
+      <template v-else-if="editable">
         <NButton
           v-if="!detail.locked"
           size="small"
@@ -144,7 +160,7 @@ async function change(action: 'restore' | 'lock' | 'unlock' | 'snapshot') {
     </div>
     <template #footer>
       <NPopconfirm
-        v-if="snapshot && editable && !detail.locked"
+        v-if="snapshot && editable && !detail.locked && !stale"
         positive-text="确认恢复"
         negative-text="取消"
         @positive-click="change('restore')"

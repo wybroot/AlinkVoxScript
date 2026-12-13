@@ -1,7 +1,17 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { NButton, NModal, NPopconfirm, NTabs, NTabPane, NTag } from 'naive-ui'
-import { Plus, Pencil, Trash2, Activity, Star, Power, Save } from '@lucide/vue'
+import {
+  Plus,
+  Pencil,
+  Trash2,
+  Activity,
+  Star,
+  Power,
+  Save,
+  AudioLines,
+  NotebookText,
+} from '@lucide/vue'
 import WorkbenchHeader from '../components/WorkbenchHeader.vue'
 import AdminUsers from '../components/AdminUsers.vue'
 import AdminReport from '../components/AdminReport.vue'
@@ -73,8 +83,12 @@ function edit(row?: Engine | Template) {
   modal.value = true
 }
 async function load() {
-  engines.value = (await api.get('/admin/engines')).data
-  templates.value = (await api.get('/admin/summary-templates')).data
+  const [available, summaries] = await Promise.all([
+    api.get('/admin/engines'),
+    api.get('/admin/summary-templates'),
+  ])
+  engines.value = available.data
+  templates.value = summaries.data
 }
 async function run(fn: () => Promise<void>) {
   if (busy.value) return
@@ -149,6 +163,11 @@ function test(id: string) {
           {{ busy ? '正在加载…' : '暂无引擎' }}
         </p>
         <section v-for="e in engines" :key="e.id">
+          <span class="engine-icon"
+            ><AudioLines v-if="e.kind === 'asr'" :size="21" /><NotebookText
+              v-else
+              :size="21"
+          /></span>
           <div class="details">
             <strong>{{ e.name }}</strong>
             <NTag v-if="e.is_default" size="small" type="success">默认</NTag>
@@ -321,6 +340,36 @@ function test(id: string) {
   </main>
 </template>
 <style scoped>
+.heading {
+  margin-bottom: 17px;
+}
+.heading h1 {
+  margin: 0;
+}
+.engine-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 7px;
+  background: #dff2f1;
+  color: #096976;
+}
+.details strong {
+  font-size: 16px;
+}
+.details p {
+  font-size: 14px;
+}
+:deep(.n-tabs-tab) {
+  padding: 16px 0;
+  font-weight: 500;
+}
+@media (max-width: 540px) {
+  .engine-icon {
+    display: none;
+  }
+}
 .heading,
 section,
 .actions {
@@ -331,8 +380,9 @@ section,
   flex-wrap: wrap;
 }
 section {
-  padding: 18px 0;
-  border-bottom: 1px solid #dfe8e7;
+  padding: 20px;
+  background: #fff;
+  border-bottom: 1px solid #e4ebee;
 }
 .details {
   flex: 1 1 310px;

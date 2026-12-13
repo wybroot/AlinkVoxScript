@@ -58,6 +58,8 @@ services:
       - minio_data:/minio-capacity:ro
       - whisper_models:/models:ro
     depends_on: &backend-deps
+      db-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -71,6 +73,15 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+  db-init:
+    build: *backend-build
+    environment: *backend-env
+    volumes:
+      - storage_data:/data
+    command: ["python", "-m", "app.dev_admin"]
+    depends_on:
+      postgres:
+        condition: service_healthy
   worker:
     build: *backend-build
     environment: *backend-env
@@ -94,15 +105,34 @@ services:
     build:
       context: ../frontend
       dockerfile: Dockerfile.dev
+      args:
+        VITE_LAN_HTTPS_PORT: ${FRONTEND_HTTPS_PORT:-5181}
     environment:
-      API_PROXY_TARGET: http://api:8000
-      MINIO_PROXY_TARGET: http://minio:9000
       MINIO_PORT: ${MINIO_PORT:-59000}
+    volumes:
+      - ./state/dev-public:/usr/share/nginx/html/lan:ro
     ports:
       - "${FRONTEND_HOST:-0.0.0.0}:${FRONTEND_PORT:-5180}:5180"
     depends_on:
       api:
         condition: service_healthy
+  lan-https: &dev-https
+    profiles: [lan]
+    image: nginx@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11
+    volumes:
+      - ./dev-https.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./state/dev-tls:/tls:ro
+    ports:
+      - "${FRONTEND_HOST:-0.0.0.0}:${FRONTEND_HTTPS_PORT:-5181}:443"
+    depends_on: [frontend]
+  test-https:
+    <<: *dev-https
+    profiles: [test-https]
+    volumes:
+      - ./dev-https.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TEST_TLS_DIR:-./state/test-tls}:/tls:ro
+    ports:
+      - "${FRONTEND_HOST:-0.0.0.0}:443:443"
   minio:
     # Official RELEASE.2025-09-07T16-13-09Z, pinned by content digest.
     image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
 import { NButton, NModal, NRadioGroup, NRadio, useMessage } from 'naive-ui'
-import { Settings2 } from '@lucide/vue'
+import { Settings2, KeyRound, LogOut, ShieldCheck } from '@lucide/vue'
+import VoxBrand from './VoxBrand.vue'
 import { errorMessage } from '../api/errors'
 import { ref } from 'vue'
 import { useAuthStore } from '../stores/auth'
@@ -40,8 +41,11 @@ async function preferences(save = false) {
     saving.value = false
   }
 }
+const props = defineProps<{ beforeLogout?: () => boolean }>()
 async function logout() {
+  if (props.beforeLogout && !props.beforeLogout()) return
   busy.value = true
+  const account = auth.session?.user.id
   try {
     await api.post('/auth/logout', {
       refresh_token: auth.session?.refresh_token,
@@ -49,7 +53,8 @@ async function logout() {
   } catch {
     /* Clear local access even when the connection has been lost. */
   } finally {
-    auth.clear()
+    if (account === auth.storedSession()?.user.id) auth.clear()
+    else auth.session = null
     records.clear()
     busy.value = false
     await router.replace('/login')
@@ -58,16 +63,19 @@ async function logout() {
 </script>
 <template>
   <header class="workbench-header">
-    <RouterLink to="/" class="brand"
-      >声笺 <span>语音转写工作台</span></RouterLink
-    >
+    <RouterLink to="/" class="brand"><VoxBrand /></RouterLink>
     <div class="account">
       <RouterLink
         v-if="auth.session?.user.role === 'admin' && $route.path !== '/admin'"
         to="/admin"
-        >管理后台</RouterLink
+        title="管理后台"
+        aria-label="管理后台"
+        ><ShieldCheck :size="17" /><span>管理后台</span></RouterLink
       >
-      <span>{{ auth.session?.user.display_name }}</span>
+      <span class="identity"
+        ><b>{{ auth.session?.user.display_name?.slice(0, 1) }}</b
+        >{{ auth.session?.user.display_name }}</span
+      >
       <NButton
         quaternary
         circle
@@ -77,7 +85,15 @@ async function logout() {
         @click="preferences()"
         ><Settings2 :size="18"
       /></NButton>
-      <NButton size="small" :loading="busy" @click="logout">退出登录</NButton>
+      <NButton
+        quaternary
+        circle
+        title="退出登录"
+        aria-label="退出登录"
+        :loading="busy"
+        @click="logout"
+        ><LogOut :size="18"
+      /></NButton>
     </div>
   </header>
   <NModal
@@ -102,11 +118,24 @@ async function logout() {
       <NRadio value="manual">手动生成摘要</NRadio>
       <NRadio value="auto">自动生成会议纪要</NRadio>
     </NRadioGroup>
-    <template #footer
-      ><NButton type="primary" :loading="saving" @click="preferences(true)"
-        >保存偏好</NButton
-      ></template
-    >
+    <template #footer>
+      <div class="actions">
+        <NButton
+          :disabled="saving"
+          @click="
+            router.push({
+              path: '/change-password',
+              query: { redirect: $route.fullPath },
+            })
+          "
+        >
+          <template #icon><KeyRound /></template>修改密码
+        </NButton>
+        <NButton type="primary" :loading="saving" @click="preferences(true)"
+          >保存偏好</NButton
+        >
+      </div>
+    </template>
   </NModal>
 </template>
 <style scoped>
@@ -118,7 +147,44 @@ async function logout() {
   min-width: 0;
   gap: 8px;
 }
-.account span {
+.account a,
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  color: #435963;
+}
+.account a {
+  padding: 7px 14px 7px 6px;
+  border-right: 1px solid #e2e9ed;
+  margin-right: 6px;
+}
+.identity {
+  max-width: 180px;
   overflow-wrap: anywhere;
+}
+.identity b {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  background: #d9f1ee;
+  color: #076b75;
+  border-radius: 50%;
+}
+@media (max-width: 650px) {
+  .account a span,
+  .identity {
+    display: none;
+  }
+  .account a {
+    padding-right: 9px;
+    margin: 0;
+  }
+  .account {
+    gap: 3px;
+  }
 }
 </style>

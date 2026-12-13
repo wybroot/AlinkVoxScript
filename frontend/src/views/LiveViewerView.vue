@@ -79,6 +79,7 @@ const mode = computed(() =>
           : '连接中',
 )
 let timer = 0,
+  refreshId = 0,
   revisionTimer = 0,
   closed = false,
   pollBusy = false,
@@ -99,7 +100,10 @@ const socket = useLiveSocket({
       error.value = ''
       clearTimeout(timer)
     }
+    const previous = live.last
     live.receive(event)
+    if (event.type === 'seg_final' && event.seq > previous + 1)
+      void live.sync(api, previous).catch(() => recover(previous))
     if (event.type === 'seg_revise') {
       highlight.value = event.seq
       clearTimeout(revisionTimer)
@@ -108,14 +112,15 @@ const socket = useLiveSocket({
     if (event.type === 'session_ended') {
       socket.stop()
       releaseWake()
-      void refresh()
+      void recover()
     }
   },
   disconnected(code) {
     if (closed || terminal.value || code === 4403 || code === 4010) {
-      void refresh()
+      if (!closed) void recover(undefined, false)
       return false
     }
+    live.partial = ''
     polling.value = true
     void poll()
     return true
@@ -124,17 +129,38 @@ const socket = useLiveSocket({
     await refresh()
   },
 })
-async function refresh() {
+async function refresh(since?: number) {
+  const request = ++refreshId
   const { data } = await api.get<LiveInfo>('/live-sessions/' + sid)
-  if (closed) return
-  live.status = data.status
+  if (closed || request !== refreshId) return
+  if (!terminal.value) live.status = data.status
   title.value = data.title
-  await live.sync(api)
+  await live.sync(api, since)
+  if (closed || request !== refreshId) return
   if (terminal.value) {
+    live.partial = ''
+    polling.value = false
     socket.stop()
     releaseWake()
   }
   error.value = ''
+}
+async function recover(since?: number, reconnect = true) {
+  if (closed) return
+  polling.value = true
+  clearTimeout(timer)
+  try {
+    await refresh(since)
+    if (reconnect && !closed && !terminal.value && !socket.connected.value) {
+      socket.connect()
+      void wake()
+    }
+    polling.value = false
+  } catch (e) {
+    if (closed) return
+    error.value = errorMessage(e)
+    timer = window.setTimeout(() => recover(since, reconnect), 3000)
+  }
 }
 async function poll() {
   if (pollBusy || closed || terminal.value || !polling.value) return
@@ -145,7 +171,9 @@ async function poll() {
     error.value = errorMessage(e)
   } finally {
     pollBusy = false
-    if (!closed && polling.value && !terminal.value) {
+    if (!closed && polling.value && terminal.value) {
+      void recover()
+    } else if (!closed && polling.value) {
       clearTimeout(timer)
       timer = window.setTimeout(poll, 3000)
     }
@@ -154,9 +182,13 @@ async function poll() {
 function pause() {
   if (!follow.value) return
   seen.value = live.last
+  // Keep the reader's window stable when the live buffer evicts old captions.
+  history.value = live.rows.slice()
   follow.value = false
 }
 function resume() {
+  historyRequest++
+  loadingHistory.value = false
   history.value = []
   follow.value = true
   void bottom()
@@ -172,22 +204,32 @@ function scroll() {
   const el = reader.value
   if (el && el.scrollHeight - el.clientHeight - el.scrollTop > 50) pause()
 }
-async function older() {
+let historyRequest = 0
+const loadingHistory = ref(false)
+async function browse(newer = false) {
+  if (loadingHistory.value) return
   const first = shown.value[0]?.seq || 1
-  if (first < 2) return
+  if (!newer && first < 2) return
+  const last = shown.value.at(-1)?.seq || 0
+  const request = ++historyRequest
+  loadingHistory.value = true
   pause()
   try {
     const { data } = await api.get('/live-sessions/' + sid + '/segments', {
       params: {
-        since_seq: Math.max(0, first - 201),
-        limit: Math.min(first - 1, 200),
+        since_seq: newer ? last : Math.max(0, first - 201),
+        limit: newer ? 200 : Math.min(first - 1, 200),
       },
     })
+    if (closed || request !== historyRequest || !data.segments.length) return
     history.value = data.segments
     await nextTick()
-    if (reader.value) reader.value.scrollTop = 0
+    if (reader.value)
+      reader.value.scrollTop = newer ? 0 : reader.value.scrollHeight
   } catch (e) {
-    error.value = errorMessage(e)
+    if (request === historyRequest) error.value = errorMessage(e)
+  } finally {
+    if (request === historyRequest) loadingHistory.value = false
   }
 }
 function releaseWake() {
@@ -233,17 +275,8 @@ async function visible() {
     releaseWake()
     return
   }
-  try {
-    await refresh()
-    if (!closed && !terminal.value) {
-      socket.connect()
-      void wake()
-    }
-  } catch (e) {
-    error.value = errorMessage(e)
-    polling.value = true
-    void poll()
-  }
+  socket.stop()
+  await recover()
 }
 watch(
   () => [
@@ -267,6 +300,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   closed = true
+  live.open('')
   clearTimeout(timer)
   clearTimeout(revisionTimer)
   releaseWake()
@@ -313,7 +347,12 @@ onBeforeUnmount(() => {
         }
       "
     >
-      <button v-if="shown[0]?.seq > 1" class="earlier" @click="older">
+      <button
+        v-if="shown[0]?.seq > 1"
+        class="earlier"
+        :disabled="loadingHistory"
+        @click="browse()"
+      >
         <History :size="17" />更早的字幕
       </button>
       <p v-if="!shown.length && !live.partial" class="waiting">
@@ -330,6 +369,14 @@ onBeforeUnmount(() => {
       <p v-if="live.partial && !history.length && !terminal" class="partial">
         <LoaderCircle :size="16" /><span>{{ live.partial }}</span>
       </p>
+      <button
+        v-if="history.length && history[history.length - 1].seq < live.last"
+        class="earlier"
+        :disabled="loadingHistory"
+        @click="browse(true)"
+      >
+        <ArrowDown :size="17" />后续字幕
+      </button>
     </div>
     <p v-if="wakeHint" class="muted">
       此浏览器无法保持常亮，请在设备设置中延长锁屏时间。

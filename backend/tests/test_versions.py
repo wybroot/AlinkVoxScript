@@ -25,6 +25,32 @@ async def draft(pipeline):
     return c, base, rows
 
 
+async def test_restore_racing_editor_preserves_winner(draft):
+    c, base, rows = draft
+    versions = base + "/versions"
+    assert (await c.post(versions, params={"base_version": 1})).status_code == 200
+    params = {"base_version": 2}
+    edit, restore = await asyncio.gather(
+        c.put(
+            base + "/segments",
+            json={**params, "changes": [{"id": rows[0]["id"], "text": "新稿"}]},
+        ),
+        c.post(versions + "/1/restore", params=params),
+    )
+    assert sorted([edit.status_code, restore.status_code]) == [200, 409]
+    loser = edit if edit.status_code == 409 else restore
+    assert loser.json()["code"] == "VERSION_CONFLICT"
+    assert (await c.post(versions, params=params)).status_code == 409
+    assert (await c.post(versions + "/1/restore", params=params)).status_code == 409
+    assert (
+        await c.post(versions + "/1/restore", params={"base_version": 0})
+    ).status_code == 422
+    assert (await c.get(base)).json()["current_version"] == 3
+    expected = "新稿" if edit.status_code == 200 else rows[0]["text"]
+    assert (await c.get(base + "/segments")).json()["items"][0]["text"] == expected
+    assert len((await c.get(versions)).json()) == 2
+
+
 async def test_edit_lock_unlock_restore(draft, pipeline):
     c, base, rows = draft
     versions = base + "/versions"
@@ -135,6 +161,9 @@ async def test_speaker_permissions_and_restore(draft, pipeline):
         await c.patch(base + "/speakers/" + str(uuid4()), json=patch)
     ).status_code == 404
     assert (await c.patch(path, headers=other, json=patch)).json() == {"version_no": 3}
+    assert (
+        await c.patch(path, headers=other, json=patch, params={"base_version": 2})
+    ).status_code == 409
     assert (await c.get(base)).json()["speakers"] == [{**old, **patch}]
     await c.post(base + "/versions/3/lock")
     assert (await c.patch(path, json={"display_name": None})).status_code == 423

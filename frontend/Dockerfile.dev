@@ -1,6 +1,11 @@
-FROM node:20-alpine
+FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-CMD ["npm", "run", "dev"]
+ARG VITE_LAN_HTTPS_PORT=5181
+RUN npm run build
+
+FROM nginx@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY nginx.dev.conf.template /etc/nginx/templates/default.conf.template

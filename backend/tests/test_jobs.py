@@ -261,6 +261,16 @@ async def test_real_broker_retry_once_exhausts_or_recovers(
         ] == "ENGINE_UNAVAILABLE" and "hidden-engine-secret" not in str(result)
         assert (await wait_state(env, recovered, "done"))["progress"] == 100
         assert calls == {failed: 2, recovered: 2}
+        logs = await env["client"].get(
+            "/api/admin/audit-logs",
+            headers=env["headers"],
+            params={"action": "job.failed"},
+        )
+        assert logs.json()["total"] == 1
+        entry = logs.json()["items"][0]
+        assert entry["target_id"] == str(failed)
+        assert entry["detail"] == {"type": "transcribe", "error": "ENGINE_UNAVAILABLE"}
+        assert "hidden-engine-secret" not in logs.text
     finally:
         await asyncio.to_thread(worker.__exit__, None, None, None)
 

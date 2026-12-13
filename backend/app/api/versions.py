@@ -1,8 +1,8 @@
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
@@ -11,6 +11,7 @@ from app.models import TranscriptVersion
 from app.services.versions import Batch, SpeakerPatch, access, change_version, version
 
 router = APIRouter(prefix="/api/transcripts/{transcript_id}", tags=["versions"])
+BaseVersion = Annotated[int | None, Query(gt=0)]
 
 
 class VersionInfo(BaseModel):
@@ -65,20 +66,31 @@ async def edit_speaker(
     body: SpeakerPatch,
     user: CurrentUser,
     service: Service,
+    base_version: BaseVersion = None,
 ) -> dict[str, int]:
     return {
         "version_no": await change_version(
-            service, transcript_id, user.id, "speaker", speaker=(speaker_id, body)
+            service,
+            transcript_id,
+            user.id,
+            "speaker",
+            speaker=(speaker_id, body),
+            base_version=base_version,
         )
     }
 
 
 @router.post("/versions")
 async def snapshot(
-    transcript_id: UUID, user: CurrentUser, service: Service
+    transcript_id: UUID,
+    user: CurrentUser,
+    service: Service,
+    base_version: BaseVersion = None,
 ) -> dict[str, int]:
     return {
-        "version_no": await change_version(service, transcript_id, user.id, "snapshot")
+        "version_no": await change_version(
+            service, transcript_id, user.id, "snapshot", base_version=base_version
+        )
     }
 
 
@@ -106,10 +118,14 @@ async def unlock(
 
 @router.post("/versions/{no}/restore")
 async def restore(
-    transcript_id: UUID, no: int, user: CurrentUser, service: Service
+    transcript_id: UUID,
+    no: int,
+    user: CurrentUser,
+    service: Service,
+    base_version: BaseVersion = None,
 ) -> dict[str, int]:
     return {
         "version_no": await change_version(
-            service, transcript_id, user.id, "restore", no=no
+            service, transcript_id, user.id, "restore", no=no, base_version=base_version
         )
     }

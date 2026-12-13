@@ -149,6 +149,10 @@ async def test_manual_and_auto(pipeline, meeting):
     r = await c.post(path, headers=h, json={"template_id": meeting})
     assert r.status_code == 202, r.text
     job = UUID(r.json()["job_id"])
+    repeated = await c.post(path, headers=h, json={"template_id": meeting})
+    assert repeated.json() == r.json()
+    assert (await c.get(path, headers=h)).json()[0]["source_version"] is None
+    assert (await c.post(base + "/versions", headers=h)).status_code == 200
     template = "/api/admin/summary-templates/" + meeting
     assert (
         await c.patch(
@@ -164,6 +168,10 @@ async def test_manual_and_auto(pipeline, meeting):
     await process(job)
     await process(job)
     info = (await c.get(base, headers=h)).json()["latest_summary"]
+    assert info["source_version"] == 2
+    assert (await c.post(base + "/versions", headers=h)).status_code == 200
+    history = (await c.get(path, headers=h)).json()
+    assert len(history) == 1 and history[0]["source_version"] == 2
     assert info["status"] == "done" and info["tokens_in"] > 0 and info["tokens_out"] > 0
     assert "流水线验收：[00:00]" in info["content_md"]
     assert info["output_mode"] == "md" and info["structured"] is None

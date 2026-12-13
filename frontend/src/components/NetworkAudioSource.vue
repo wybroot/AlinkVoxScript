@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { NButton, NPopconfirm } from 'naive-ui'
-import { Save, Trash2 } from '@lucide/vue'
+import { Activity, Save, Trash2 } from '@lucide/vue'
+import { streamIssues } from '../stores/live'
 import { useApi } from '../api'
 import { errorMessage } from '../api/errors'
 
@@ -16,9 +17,33 @@ const address = ref('')
 const channel = ref<number | null>(null)
 const busy = ref(false)
 const error = ref('')
+const result = ref('')
+const testing = ref(false)
+async function test() {
+  if (busy.value || testing.value) return
+  testing.value = true
+  result.value = error.value = ''
+  try {
+    const { data } = await api.post<{
+      ok: boolean
+      issue?: keyof typeof streamIssues
+      silent?: boolean
+    }>(endpoint + '/test', null, { timeout: 20000 })
+    if (data.ok)
+      result.value = data.silent
+        ? '已接通，首帧为静音。'
+        : '已接通，收到音频信号。'
+    else error.value = streamIssues[data.issue ?? 'no_audio']
+  } catch (e) {
+    error.value = errorMessage(e)
+  } finally {
+    testing.value = false
+  }
+}
 
 async function update(action: 'save' | 'remove' | 'read') {
-  if (busy.value) return
+  if (busy.value || testing.value) return
+  result.value = ''
   busy.value = true
   error.value = ''
   try {
@@ -77,12 +102,21 @@ onMounted(() => update('read'))
         type="primary"
         attr-type="submit"
         :loading="busy"
-        :disabled="!address.trim()"
+        :disabled="!address.trim() || testing"
         ><template #icon><Save /></template>保存音频源</NButton
+      >
+      <NButton
+        v-if="config?.configured"
+        :loading="testing"
+        :disabled="
+          busy || !!address.trim() || channel !== (config.channel ?? null)
+        "
+        @click="test"
+        ><template #icon><Activity :size="16" /></template>测试音频源</NButton
       >
       <NPopconfirm v-if="config?.configured" @positive-click="update('remove')">
         <template #trigger
-          ><NButton :disabled="busy"
+          ><NButton :disabled="busy || testing"
             ><template #icon><Trash2 /></template>移除</NButton
           ></template
         >
@@ -90,5 +124,6 @@ onMounted(() => update('read'))
       </NPopconfirm>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="result" role="status">{{ result }}</p>
   </form>
 </template>

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from time import monotonic
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -16,6 +17,15 @@ from app.services.live.capture import CaptureManager, CaptureState
 
 SETTING = "network_audio_source"
 RETRY_SECONDS = 5
+StreamIssue = Literal["timeout", "unavailable", "no_audio", "disconnected"]
+
+
+def issue(error: OSError | StopAsyncIteration, received: bool) -> StreamIssue:
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "unavailable"
+    return "disconnected" if received else "no_audio"
 
 
 class Source(BaseModel):
@@ -99,7 +109,8 @@ async def pull(
                 while True:
                     try:
                         data = await anext(audio)
-                    except (StopAsyncIteration, OSError):
+                    except (StopAsyncIteration, OSError) as exc:
+                        state.stream_issue = issue(exc, state.pcm.received_samples > 0)
                         break
                     async with (
                         state.feed_lock,
@@ -125,6 +136,7 @@ async def pull(
                             await manager.abort(sid, "FORBIDDEN")
                             return
                         state.stream_status = "receiving"
+                        state.stream_issue = None
                         await state.ingest(
                             data, monotonic(), save_audio=item.save_audio
                         )

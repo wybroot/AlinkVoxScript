@@ -109,6 +109,8 @@ class BlobStore(Protocol):
 | 方法/路径 | 说明 |
 |---|---|
 | POST `/api/uploads/init` | `{filename, size_bytes, sha256, content_type}` → `{upload_id, url, method:"PUT", headers, expires_at}`；校验格式/大小/配额 |
+| GET `/api/uploads/limits` | 当前用户的 used_bytes、reserved_bytes（未过期预留）、quota_bytes 和 max_file_bytes。界面预检，最终以 init 锁内校验为准。 |
+| DELETE `/api/uploads/{upload_id}` | 仅本人可取消待完成的上传。与 complete 按用户锁串行，取消返回 204，重复取消幂等；非本人返回 404。保留已完成文件和引用，不能通过此接口删除原件。 |
 | PUT `/api/uploads/{id}/content` | Bearer + 原始二进制流，代理转存 pending 对象；成功 204，实际字节超过声明大小 413 |
 | POST `/api/uploads/{id}/complete` | 校验对象存在、大小、sha256、音频流及可选时长上限 → `{file_id}`（`pending→ready`） |
 | GET `/api/transcripts/{id}/audio?kind=playback\|original` | 权限校验后 302 到预签名 GET（TTL 1h，支持 Range） |
@@ -116,6 +118,7 @@ class BlobStore(Protocol):
 | GET `/api/admin/storage/stats` | 按 kind/用户汇总用量、磁盘剩余、配额使用 TOP N |
 
 - 预签名 TTL：PUT 15 分钟；GET 1 小时。
+- 取消时 incoming 记录转为 deleted，立即归还预留空间。已签发的 PUT 不会因此失效，临时对象仍在 PUT 过期 24 小时后由清理任务删除。若断网导致无法通知服务端，预留随 PUT 到期失效。
 - 预签名直传需要 MinIO 配置 CORS（允许前端 Origin 的 PUT/GET/HEAD）。
 - `upload_mode=proxy` 时，`init` 返回 API 代理地址，由服务端流式转存（局域网小文件/兼容场景）。
 
