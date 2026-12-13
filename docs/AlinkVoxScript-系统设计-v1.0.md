@@ -55,7 +55,7 @@ AlinkVoxScript（声笺）是一个面向团队内部使用的智能语音识别
 - 观众加入会话：必须登录；加入即获得该会话的只读实时视图
 
 **文件转写**
-- 上传音频/视频（mp3/wav/m4a/aac/flac/mp4/mov/mkv 等），后台可配置单文件上限，默认无硬限
+- 上传音频/视频（mp3/wav/m4a/aac/flac/mp4/mov/mkv 等），后台可配置单文件时长上限（默认不限）；单次上传字节上限默认 2048MiB，同时受用户配额约束
 - 异步任务：排队 → 归一化 → ASR →（可选）说话人分离 → 入库 →（可选）自动摘要
 - 进度显示、失败重试、取消
 - 转写详情：音频回放与段落时间轴联动
@@ -276,6 +276,7 @@ class ASREngine(Protocol):
 - 能力声明驱动 UI：引擎不支持时间戳则隐藏相关字段；不支持说话人则禁用分离开关。
 - 引擎配置存 `engine_configs`（provider、参数、加密密钥），后台可改默认引擎并热切换；会话/任务创建时快照所用引擎，避免执行中切换导致不一致。
 - **路线（M4）**：推理抽成独立服务 `asr_service`（独占 GPU、引擎即服务、模型空闲卸载、内部 HTTP/WS 契约），适配层增加 `remote_engine`；本地进程内实现保留给开发与测试。详见详细设计 §10.3。
+- M1-6 已交付统一毫秒结果 / 能力、mock 与离线 faster-whisper 1.2.1（详细设计 §8.2）。模型按本地目录显式准备，加载 / 推理在线程中执行；当前两个适配器只声明 timestamps / languages，原生流式和分离按后续任务接入。真模型先用 tiny / CPU int8 本机验证，large-v3 / CUDA 仍需里程碑验证；验收见 reports/m1-6.md。
 - 能力声明增加 `word_timestamps`；可选引入 WhisperX 式词级对齐（M5 增强，用于更精细的编辑锚点）。
 
 ### 4.5 说话人分离（文件转写）
@@ -316,7 +317,7 @@ class ASREngine(Protocol):
 
 ### 4.10 管理后台
 
-- 用户管理：创建（初始密码 + 首次改密）、禁用、重置密码、角色。
+- 用户管理：创建（初始密码仅返回一次 + 首次改密）、列表筛选、启用/禁用、重置密码、角色；禁止禁用或降级自己。禁用、角色变更与重置密码吊销目标用户全部会话，重置不会启用禁用账号。
 - 引擎配置：ASR/LLM 列表、默认引擎、密钥（写入即加密，仅显示掩码）、连通性测试。
 - 用量统计：按用户/日期汇总 `usage_records`（音频时长、字数、引擎、会话数）。
 - 审计日志：过滤（用户/动作/时间）、详情查看。
@@ -325,8 +326,8 @@ class ASREngine(Protocol):
 
 ### 4.11 鉴权与权限
 
-- JWT：access 15min + refresh 7d（轮换、可吊销，存 `refresh_tokens` 哈希）。
-- 密码：bcrypt；首次登录 `must_change_password`。
+- JWT：access 15min + refresh 7d（轮换、可吊销，存 `refresh_tokens` 哈希）。access 绑定会话记录，刷新/退出/吊销立即使对应 access 失效；旧 refresh 复用吊销该用户全部会话。首登未改密只允许登录、刷新、退出及改密；同用户名与 peer IP 五次错误密码/五分钟，第六次起 429。
+- 密码：bcrypt（cost=12，随机盐）；新密码至少 8 个字符、UTF-8 最多 72 字节，不截断；首次登录 `must_change_password`。管理员通过 CLI 隐藏输入或标准输入初始化，不内置默认密码，重复初始化不重置已有账号。
 - 资源权限判定顺序：owner → transcript_members(edit/view) → 拒绝。
 - 采集令牌：会话内一次性+可轮换，只允许采集 WS 使用。
 - 审计：登录、创建/编辑/删除/分享/锁定/导出/后台配置均记录。
@@ -358,12 +359,15 @@ class ASREngine(Protocol):
 
 **files**：`id, owner_id, kind(upload_original|playback_audio|live_recording|export|attachment), transcript_id(null), live_session_id(null), storage(local|s3), object_key, mime, size_bytes, sha256, ref_count, duration_ms(null), status(pending|ready|deleted), expires_at(null), deleted_at(null)`；idx(owner_id,kind)、(owner_id,sha256)、(expires_at) where ready
 
+**file_references**：`id（上传用 upload_id）, file_id, owner_id, transcript_id(null), live_session_id(null), expires_at(null), released_at(null), created_at`。files 保持对象键唯一，去重直接复用记录；转写归属与逐引用留存由此表表达，files.ref_count 为未释放引用数、expires_at 为下一引用到期时间。配额按 owner 的唯一 ready 对象字节统计，pending 上传预留声明大小，原件清理不影响独立播放引用。已确认变更依据见 `reports/m1-11-design-change-proposal.md`。
+
+
 **summaries**：`id, transcript_id, template_id, template_snapshot(text), status, content_md, model, tokens_in, tokens_out, created_by`
 **summary_templates**：`id, name, prompt, is_builtin, updated_by`
 
 **engine_configs**：`id, kind(asr|llm), provider, name, config(jsonb, 密钥加密), is_default, enabled`
 
-**jobs**：`id, type(transcribe|live_finalize|summarize|export|cleanup), ref_id, status, progress, error, priority(live>file), worker, started_at, finished_at`
+**jobs**：`id, type(transcribe|live_finalize|summarize|export|cleanup), ref_id, engine_snapshot_encrypted, status, progress, error, priority(live>file), worker, started_at, finished_at`
 
 **usage_records**：`id, user_id, kind(file|live), audio_ms, char_count, engine_id`
 
@@ -386,7 +390,7 @@ class ASREngine(Protocol):
 - `POST /auth/change-password`（首登强制）
 
 **转写**
-- `POST /uploads/init`（filename、size、sha256、content_type）→ 预签名直传；`POST /uploads/{id}/complete` → `{file_id}`（两段式上传，详见存储子系统设计 §6）
+- `POST /uploads/init`（filename、size_bytes、sha256、content_type）→ 预签名直传；`POST /uploads/{id}/complete` → `{file_id}`（两段式上传，详见存储子系统设计 §6）
 - `POST /transcripts`（file_id、title、language、diarize、folder_id）→ 202 + job
 - `GET /transcripts/{id}/audio?kind=playback|original` → 302 预签名（Range 可用）
 - `GET /transcripts?folder_id=&tag=&q=&sort=&page=`
@@ -507,7 +511,7 @@ Worker: ffmpeg 抽取音轨/归一化 → ASR（分块/VAD）→（可选）pyan
 
 - 上传/转写任务可重试（幂等以 job + transcript 状态判断）。
 - WS 断线：采集端 30s 宽限重连；观众端补拉 backlog；会话中途失败标记 `failed` 并保留已确认内容。
-- ffmpeg 与 ASR 失败分级：归一化失败直接失败；识别失败重试 1 次后置 `failed` 并给出错误码。
+- ffmpeg 与 ASR 失败分级：归一化失败直接失败；可恢复的识别 / 存储执行异常重试 1 次（60 秒）后置 `failed` 并给出安全错误码。任务状态持久化于 jobs，归一化 WAV 成功即删、失败保留 24h；取消协作停止且不能被晚到成功覆盖。
 
 ---
 
@@ -595,3 +599,9 @@ AlinkVoxScript/
 - 已核查：[whisper_streaming](https://github.com/ufal/whisper_streaming)（MIT，LocalAgreement 参考）、[WhisperLive](https://github.com/collabora/WhisperLive)（MIT，WS 交互参考）、[RealtimeSTT](https://github.com/KoljaB/RealtimeSTT)（Apache-2.0，预览/确认文本参考）、[whisper-asr-webservice](https://github.com/ahmetoner/whisper-asr-webservice)（MIT，M4 服务边界参考）。
 - 项目源码许可不涵盖模型权重、FFmpeg 或传递依赖。未来引入时须按具体版本再次核查；Scriberr / Whishper 保持仅思路参考。
 - 本期实际依赖登记见 [dependency-licenses.md](dependency-licenses.md)，包版本以锁文件为准。
+
+### 11.2 M2-1～3 实现补充
+
+网关按详细设计 §17.1 仅运行一个进程，开始操作通过数据库事务锁限制 live/ending 合计一个；重启先恢复旧会话，完成前拒绝 start。会话创建时加密固定引擎配置，迁移 0007 增加快照列。采集 WS 令牌只走子协议，重连宽限 30s 复用样本时钟和 Silero 循环状态，stop 后冻结音频。最小 1s 按有效语音计算，满足 U-LIVE-03；完整补充与阶段边界见 [实现约定](reports/m2-capture-design-clarifications.md) 和 [验收报告](reports/m2-3.md)。
+
+M2-11～12 已实现按会话计时与可选 LocalAgreement，保留固定窗口为默认；首次采集按 `system_settings.streaming_strategy` 选定，断线期间不变。实测口径、配置和正式验收限制见 [策略对比](reports/strategy-comparison.md)。

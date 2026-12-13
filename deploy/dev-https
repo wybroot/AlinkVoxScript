@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+ip=${1:?Usage: bash deploy/dev-https IPv4 [--test-443]}
+[[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || exit 2
+for octet in ${ip//./ }; do
+    [[ "$octet" == 0 || "$octet" != 0* ]] && ((10#$octet <= 255)) || exit 2
+done
+umask 077
+public=state/dev-public
+case ${2:-} in
+    '') tls=state/dev-tls; ca="$public/voxs-dev.crt"; label=LAN ;;
+    --test-443)
+        tls=state/test-tls
+        ca="$public/voxs-test-443.crt"
+        label=Test
+        export TEST_TLS_DIR="$PWD/$tls"
+        ;;
+    *) exit 2 ;;
+esac
+mkdir -p "$tls" "$public"
+chmod 755 "$public"
+if [[ ! -e $tls/server.key && ! -e $tls/server.crt && ! -e $ca ]]; then
+    # Issue just one server certificate. Never retain the signing key.
+    tmp=$(mktemp -d)
+    trap 'rm -f "$tmp/issuer.key" "$tmp/server.csr" "$tmp/server.key"; rmdir "$tmp"' EXIT
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+        -subj "/CN=AlinkVoxScript $label $ip" -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -keyout "$tmp/issuer.key" -out "$ca"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj "/CN=$ip" -keyout "$tmp/server.key" -out "$tmp/server.csr"
+    openssl x509 -req -in "$tmp/server.csr" -days 364 -CA "$ca" \
+        -CAkey "$tmp/issuer.key" -set_serial 2 -out "$tls/server.crt" \
+        -extfile <(printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$ip")
+    mv "$tmp/server.key" "$tls/server.key"
+    chmod 644 "$ca"
+fi
+openssl verify -verify_ip "$ip" -purpose sslserver -CAfile "$ca" "$tls/server.crt"
+sha256sum "$ca"
+if [[ ${2:-} == --test-443 ]]; then
+    docker compose -f docker-compose.dev.yml --profile test-https up -d --no-deps test-https
+    printf 'https://%s/live/new\n' "$ip"
+    exit 0
+fi
+docker compose -f docker-compose.dev.yml --profile lan up -d --no-deps --build frontend lan-https
+printf 'https://%s:%s/live/new\n' "$ip" "${FRONTEND_HTTPS_PORT:-5181}"

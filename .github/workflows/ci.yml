@@ -1,4 +1,4 @@
-name: Sprint 0 checks
+name: CI
 on: [push, pull_request]
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
       SECRET_KEY: ci-only-key-at-least-thirty-two-bytes
       DATABASE_URL: postgresql+asyncpg://alinkvoxscript:test-password@localhost:5432/alinkvoxscript
       REDIS_URL: redis://localhost:6379/0
+      S3_ENDPOINT: http://localhost:59000
+      S3_PUBLIC_ENDPOINT: http://localhost:59000
     defaults:
       run:
         working-directory: backend
@@ -37,10 +39,89 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.lock
       - run: pip install -r requirements.lock
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
+      - name: Start MinIO
+        run: |
+          docker run -d --name storage-test -p 127.0.0.1:59000:9000 \
+            -e MINIO_ROOT_USER=minio-dev -e MINIO_ROOT_PASSWORD=minio-dev-password \
+            --health-cmd 'curl -f http://localhost:9000/minio/health/live' \
+            --health-interval 2s --health-timeout 2s --health-retries 30 \
+            ghcr.io/projekt-manager-org/minio@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2 server /data
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://localhost:59000/minio/health/live; then exit 0; fi
+            sleep 2
+          done
+          docker logs storage-test
+          exit 1
       - run: ruff check . && ruff format --check .
-      - run: mypy app
+      - run: mypy app asr_service
+      - run: python ../agent/test_capture.py
       - run: alembic upgrade head && alembic check
       - run: pytest -m "not gpu and not slow" --cov=app --cov-fail-under=70 --cov-report=xml --junitxml=junit.xml
+      - name: Storage coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'api/uploads.py', 'api/storage.py', 'services/media.py', 'services/storage/blob.py', 'services/storage/service.py', 'services/storage/cli.py', 'services/storage/initialize.py'}
+          targets.update({'workers/maintenance.py', 'api/admin_reports.py', 'api/admin_settings.py'})
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
+      - name: Authentication coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'core/security.py', 'services/auth.py', 'services/users.py', 'services/sessions.py', 'api/auth.py', 'services/admin_users.py', 'api/admin_users.py', 'cli.py'}
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
+      - name: Job coverage gate (85%)
+        run: |
+          python - <<'PYCODE'
+          import xml.etree.ElementTree as ET
+          targets = {'api/jobs.py', 'services/jobs.py', 'services/job_media.py', 'workers/runner.py', 'workers/celery_app.py', 'api/exports.py', 'services/export/render.py', 'workers/export.py'}
+          targets.update({'api/engines.py', 'api/templates.py', 'api/summaries.py', 'services/summary.py', 'workers/summarize.py'})
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PYCODE
+      - name: ASR adapter coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'services/asr/base.py', 'services/asr/mock.py', 'services/asr/faster_whisper.py', 'services/asr/registry.py'}
+          targets.update({'services/asr/funasr.py', 'services/asr/remote_engine.py'})
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
+      - name: Transcription, permission and audit coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'api/transcripts.py', 'services/transcripts.py', 'services/transcript_access.py', 'services/versions.py', 'api/versions.py', 'api/members.py', 'api/folders.py', 'api/tags.py', 'services/engines.py', 'services/dispatch.py', 'workers/transcribe.py', 'services/audit.py'}
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
+      - name: Live capture, recognition and viewer coverage gate (85%)
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          targets = {'api/live.py', 'api/capture.py', 'api/viewer.py', 'services/live/sessions.py', 'services/live/capture.py', 'services/live/buffer.py', 'services/live/vad.py', 'services/live/pipeline.py', 'services/live/revise.py', 'services/live/events.py', 'services/live/finalize.py', 'services/live/latency.py', 'services/live/agreement.py'}
+          targets.add('services/live/network.py')
+          rates = {item.attrib['filename']: float(item.attrib['line-rate']) for item in ET.parse('coverage.xml').iter('class')}
+          assert targets <= rates.keys(), f'Missing coverage: {targets - rates.keys()}'
+          for name in targets:
+              assert rates[name] >= .85, f'{name}: {rates[name]:.1%} < 85%'
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

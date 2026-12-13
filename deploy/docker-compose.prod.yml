@@ -1,0 +1,119 @@
+name: vox-prod
+x-health: &health
+  interval: 5s
+  timeout: 5s
+  retries: 24
+x-backend: &backend
+  image: vox-backend:${VOX_TAG:-m4}
+  restart: unless-stopped
+  environment: &env
+    APP_ENV: prod
+    ASR_SERVICE_URL: ${ASR_SERVICE_URL-http://asr_service:8100}
+    ASR_SERVICE_TOKEN: ${ASR_SERVICE_TOKEN:?}
+    SECRET_KEY: ${SECRET_KEY:?}
+    FERNET_KEY: ${FERNET_KEY:?}
+    DATABASE_URL: postgresql+asyncpg://vox:${PG_PASSWORD:?}@postgres/vox
+    REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+    S3_ENDPOINT: http://minio:9000
+    S3_PUBLIC_ENDPOINT: ${PUBLIC_URL:?}
+    PUBLIC_BASE_URL: ${PUBLIC_URL:?}
+    STORAGE_CAPACITY_DIR: /data
+    S3_ACCESS_KEY: ${MINIO_APP_USER:-}
+    S3_SECRET_KEY: ${MINIO_APP_PASSWORD:-}
+  volumes:
+    - ${VOX_STATE:?}/scratch:/data
+    - ${VOX_MODELS:?}:/models:ro
+  depends_on: &deps
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    minio: {condition: service_healthy}
+services:
+  storage-init:
+    profiles: [bootstrap]
+    image: vox-backend:${VOX_TAG:-m4}
+    command: ["python","-m","app.services.storage.provision"]
+    environment:
+      MINIO_USER: ${MINIO_USER:?}
+      MINIO_PASSWORD: ${MINIO_PASSWORD:?}
+      MINIO_APP_USER: ${MINIO_APP_USER:-}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:-}
+  asr_service:
+    image: vox-backend:${VOX_TAG:-m4}
+    restart: unless-stopped
+    environment:
+      ASR_SERVICE_TOKEN: ${ASR_SERVICE_TOKEN:?}
+      ASR_DEVICE: ${ASR_DEVICE:-cpu}
+      MODEL_IDLE_UNLOAD_MINUTES: ${MODEL_IDLE_UNLOAD_MINUTES:-15}
+    command: ["uvicorn","asr_service.main:create_app","--factory","--host","0.0.0.0","--port","8100","--no-access-log","--ws","websockets-sansio","--ws-max-size","65536"]
+    volumes: ["${VOX_MODELS:?}:/models:ro"]
+    healthcheck:
+      <<: *health
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8100/healthz',timeout=4)"]
+  postgres:
+    image: postgres@sha256:aae6554de426ae1990f1a939ff183a0299146cf7142a6f4c379c3357af9cc2d8
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vox
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?}
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      <<: *health
+      test: ["CMD","pg_isready","-U","vox"]
+  redis:
+    image: redis@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+    command: ["redis-server","--requirepass","${REDIS_PASSWORD:?}","--appendonly","yes"]
+    volumes: ["redis:/data"]
+    healthcheck:
+      <<: *health
+      test: ["CMD","redis-cli","ping"]
+  minio:
+    image: ghcr.io/projekt-manager-org/minio@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:?}
+      MINIO_BROWSER: "off"
+    command: ["server","/data"]
+    volumes: ["${VOX_STATE:?}/objects:/data"]
+    healthcheck:
+      <<: *health
+      test: ["CMD","curl","-fsS","http://localhost:9000/minio/health/live"]
+  api:
+    <<: *backend
+    build:
+      context: ../backend
+      args:
+        RUNTIME: ${RUNTIME:-dependencies}
+        WITH_PYANNOTE: ${WITH_PYANNOTE:-0}
+    healthcheck:
+      <<: *health
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz',timeout=4)"]
+  worker:
+    <<: *backend
+    command: ["celery","-A","app.workers.celery_app:celery_app","worker","--concurrency=1","--queues=live,gpu,default","--hostname=vox@%h","--loglevel=WARNING"]
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL","celery -A app.workers.celery_app:celery_app inspect ping -d vox@$$HOSTNAME --timeout 2"]
+  beat:
+    <<: *backend
+    command: ["celery","-A","app.workers.celery_app:celery_app","beat","--schedule=/tmp/beat"]
+  web:
+    image: vox-web:${VOX_TAG:-m4}
+    build:
+      context: ../frontend
+      args:
+        WEB_BUILD: ${WEB_BUILD:-dependencies}
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+    ports: ["${VOX_BIND:-127.0.0.1}:${VOX_PORT:-8443}:443"]
+    volumes: ["${VOX_STATE:?}/tls:/tls:ro"]
+    healthcheck:
+      <<: *health
+      test: ["CMD","wget","--no-check-certificate","-qO-","https://127.0.0.1/healthz"]
+volumes:
+  pg:
+  redis:

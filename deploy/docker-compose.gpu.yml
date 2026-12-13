@@ -1,0 +1,11 @@
+services:
+  asr_service:
+    environment:
+      ASR_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]

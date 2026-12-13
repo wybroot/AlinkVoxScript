@@ -1,0 +1,56 @@
+.admin-pane {
+  padding: 12px 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.admin-bar,
+.admin-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.admin-bar {
+  margin-bottom: 18px;
+  align-items: end;
+}
+.admin-row {
+  padding: 14px 0;
+  border-bottom: 1px solid #dfe8e7;
+}
+.admin-row > div:first-child {
+  flex: 1 1 240px;
+}
+.admin-row small {
+  display: block;
+  color: #566d7d;
+  margin-top: 4px;
+}
+.admin-pane label {
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  min-width: 0;
+}
+.admin-pane :is(input, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid #ccd9de;
+  background: white;
+  border-radius: 5px;
+  color: inherit;
+  font: inherit;
+}
+.admin-pane h3 {
+  margin: 24px 0 6px;
+  font-size: 16px;
+}
+.admin-pane [role='alert'] {
+  color: #ae391d;
+}
+.admin-pane progress {
+  accent-color: #168075;
+  max-width: 100%;
+}

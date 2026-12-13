@@ -1,4 +1,8 @@
 包	版本	许可证	来源
+@types/trusted-types	2.0.7	MIT	https://registry.npmjs.org/@types/trusted-types/-/trusted-types-2.0.7.tgz
+dompurify	3.5.1	(MPL-2.0 OR Apache-2.0)	https://registry.npmjs.org/dompurify/-/dompurify-3.5.1.tgz
+marked	16.4.2	MIT	https://registry.npmjs.org/marked/-/marked-16.4.2.tgz
+@lucide/vue	1.90.0	ISC	https://registry.npmjs.org/@lucide/vue/-/vue-1.90.0.tgz
 @babel/helper-string-parser	7.29.17	MIT	https://registry.npmjs.org/@babel/helper-string-parser/-/helper-string-parser-7.29.17.tgz
 @babel/helper-validator-identifier	7.29.17	MIT	https://registry.npmjs.org/@babel/helper-validator-identifier/-/helper-validator-identifier-7.29.17.tgz
 @babel/parser	7.29.18	MIT	https://registry.npmjs.org/@babel/parser/-/parser-7.29.18.tgz
@@ -204,6 +208,7 @@ gopd	1.2.0	MIT	https://registry.npmjs.org/gopd/-/gopd-1.2.0.tgz
 has-flag	4.0.0	MIT	https://registry.npmjs.org/has-flag/-/has-flag-4.0.0.tgz
 has-symbols	1.1.0	MIT	https://registry.npmjs.org/has-symbols/-/has-symbols-1.1.0.tgz
 has-tostringtag	1.0.2	MIT	https://registry.npmjs.org/has-tostringtag/-/has-tostringtag-1.0.2.tgz
+hash-wasm	4.13.0	MIT	https://registry.npmjs.org/hash-wasm/-/hash-wasm-4.13.0.tgz
 hasown	2.0.4	MIT	https://registry.npmjs.org/hasown/-/hasown-2.0.4.tgz
 highlight.js	11.12.0	BSD-3-Clause	https://registry.npmjs.org/highlight.js/-/highlight.js-11.12.0.tgz
 hookable	5.5.3	MIT	https://registry.npmjs.org/hookable/-/hookable-5.5.3.tgz

@@ -1,28 +1,58 @@
 包	版本	许可证
+websockets	17.4	BSD-3-Clause
 alembic	1.20.1	MIT
+amqp	5.4.2	BSD
 annotated-doc	0.0.7	MIT
 annotated-types	0.8.0	MIT
 anyio	4.16.0	MIT
+argon2-cffi	25.1.0	MIT
+argon2-cffi-bindings	26.2.0	MIT
 asyncpg	0.32.0	Apache-2.0
+av	18.1.1	BSD-3-Clause; bundled FFmpeg LGPL-3.0-or-later
+bcrypt	5.0.0	Apache-2.0
+billiard	4.3.2	BSD
+celery	5.6.3	BSD-3-Clause
 certifi	2026.11.20	MPL-2.0
+cffi	2.1.1	MIT-0
 click	8.5.1	BSD-3-Clause
+click-didyoumean	0.3.1	MIT
+click-plugins	1.1.1.2	New BSD
+click-repl	0.4.1	MIT
 coverage	7.18.0	Apache-2.0
+cryptography	51.0.1	Apache-2.0 OR BSD-3-Clause
+ctranslate2	4.9.2	MIT
 fastapi	0.167.0	MIT
+faster-whisper	1.2.1	MIT
+filelock	4.5.0	MIT
+flatbuffers	25.12.19	Apache-2.0
+fsspec	2026.9.0	BSD-3-Clause
 greenlet	3.5.6	MIT AND PSF-2.0
 h11	0.16.0	MIT
+hf-xet	1.8.2	Apache-2.0
 httpcore	1.0.9	BSD-3-Clause
+httpcore2	2.18.1	BSD-3-Clause
 httpx	0.29.0	BSD-3-Clause
+httpx2	2.18.1	BSD-3-Clause
+huggingface_hub	2.7.0	Apache-2.0
 idna	3.21	BSD-3-Clause
 iniconfig	2.3.1	MIT
+kombu	5.6.2	BSD-3-Clause
 librt	0.17.0	MIT
 Mako	1.4.3	MIT
 MarkupSafe	3.0.4	BSD-3-Clause
+minio	7.2.20	Apache-2.0
 mypy	1.20.2	MIT
 mypy_extensions	1.2.0	MIT
+numpy	2.4.6	BSD-3-Clause; bundled third-party notices
+onnxruntime	1.32.0	MIT
 opentelemetry-api	1.46.1	Apache-2.0
 packaging	26.4	Apache-2.0 OR BSD-2-Clause
 pathspec	1.1.1	License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)
 pluggy	1.7.0	MIT
+prompt-toolkit	3.0.53	BSD-3-Clause
+protobuf	7.37.0	BSD-3-Clause
+pycparser	3.12	BSD-3-Clause
+pycryptodome	4.7.0	BSD-2-Clause AND Unlicense AND MIT
 pydantic	2.14.4	MIT
 pydantic-settings	2.16.4	MIT
 pydantic_core	2.50.5	MIT
@@ -31,13 +61,38 @@ PyJWT	2.15.1	MIT
 pytest	8.4.2	MIT
 pytest-asyncio	0.26.0	Apache-2.0
 pytest-cov	6.3.0	MIT
+python-dateutil	4.0.0	BSD-3-Clause
 python-dotenv	1.2.4	BSD-3-Clause
+PyYAML	6.0.4	MIT
 redis	5.3.1	MIT
 ruff	0.17.6	MIT
 SQLAlchemy	2.0.59	MIT
 starlette	1.10.0	BSD-3-Clause
 structlog	25.5.0	MIT OR Apache-2.0
+tokenizers	0.23.3	Apache-2.0
+tqdm	4.70.1	MPL-2.0 AND MIT
+truststore	0.10.5	MIT
 typing-inspection	0.4.5	MIT
 typing_extensions	4.16.0	PSF-2.0
+tzdata	2026.6	Apache-2.0
+tzlocal	5.4.5	MIT
+urllib3	2.8.0	MIT
 uvicorn	0.56.0	BSD-3-Clause
+vine	5.1.0	BSD
+wcwidth	0.9.6	MIT
 wheel	0.46.3	MIT
+
+weasyprint	68.1	BSD
+python-docx	1.2.0	MIT
+Jinja2	3.1.6	BSD
+cssselect2	0.10.1	BSD
+fonttools	4.69.1	MIT
+lxml	6.2.1	BSD-3-Clause
+pillow	13.0.0	MIT-CMU
+pydyf	0.13.0	BSD
+pyphen	0.19.0	GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1
+tinycss2	1.5.1	BSD
+tinyhtml5	2.1.0	MIT
+brotli	1.2.1	MIT
+webencodings	0.6.1	BSD
+zopfli	0.4.3	Apache-2.0
